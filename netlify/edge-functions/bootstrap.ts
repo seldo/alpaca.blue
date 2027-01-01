@@ -4,10 +4,10 @@
 // MGET over HTTP (~15-30ms, zero Node.js Lambda cold start, zero RDS hit).
 //
 // Fallback: on cache miss, legacy cookie without blueskyDid, or expired Bluesky
-// token, returns `context.next()` to fall through cleanly to the Node.js Hono
-// function, which reads MariaDB / refreshes OAuth and populates Redis.
+// token, returns `undefined` so the request passes straight through to the
+// Node.js Hono function, which reads MariaDB / refreshes OAuth and populates Redis.
 
-import { unsealData } from "npm:iron-session@8.0.4";
+import { unsealData } from "iron-session";
 
 interface SessionData {
   userId?: number;
@@ -45,21 +45,21 @@ interface CachedUserBootstrap {
   settings: { repostFanout: boolean };
 }
 
+interface EdgeContext {
+  cookies: {
+    get: (name: string) => string | undefined;
+  };
+}
+
+declare const Netlify: {
+  env: {
+    get: (name: string) => string | undefined;
+  };
+};
+
 const SESSION_COOKIE_NAME = "alpaca_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14;
 const EXPIRY_MARGIN_MS = 120_000;
-
-function parseCookie(header: string | null, name: string): string | null {
-  if (!header) return null;
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx === -1) continue;
-    if (part.slice(0, idx).trim() === name) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
-    }
-  }
-  return null;
-}
 
 function parseJsonValue<T>(v: unknown): T | null {
   if (!v) return null;
@@ -76,18 +76,18 @@ function parseJsonValue<T>(v: unknown): T | null {
 
 export default async function handler(
   request: Request,
-  context: { next: () => Promise<Response> },
-): Promise<Response> {
-  if (request.method !== "GET") return context.next();
+  context: EdgeContext,
+): Promise<Response | undefined> {
+  if (request.method !== "GET") return;
 
-  const secret = Deno.env.get("SESSION_SECRET");
-  const redisUrl = Deno.env.get("UPSTASH_REDIS_REST_URL");
-  const redisToken = Deno.env.get("UPSTASH_REDIS_REST_TOKEN");
-  const keyPrefix = Deno.env.get("REDIS_KEY_PREFIX") ?? "";
+  const secret = Netlify.env.get("SESSION_SECRET");
+  const redisUrl = Netlify.env.get("UPSTASH_REDIS_REST_URL");
+  const redisToken = Netlify.env.get("UPSTASH_REDIS_REST_TOKEN");
+  const keyPrefix = Netlify.env.get("REDIS_KEY_PREFIX") ?? "";
 
-  if (!secret || !redisUrl || !redisToken) return context.next();
+  if (!secret || !redisUrl || !redisToken) return;
 
-  const rawCookie = parseCookie(request.headers.get("cookie"), SESSION_COOKIE_NAME);
+  const rawCookie = context.cookies.get(SESSION_COOKIE_NAME);
   if (!rawCookie) {
     return new Response(JSON.stringify({ error: "Not authenticated" }), {
       status: 401,
@@ -109,8 +109,8 @@ export default async function handler(
   }
 
   if (typeof session?.userId !== "number" || !session.blueskyDid) {
-    // Legacy cookie or invalid session → fall through to Node.js handler.
-    return context.next();
+    // Legacy cookie or invalid session → pass through to Node.js handler.
+    return;
   }
 
   try {
@@ -126,23 +126,28 @@ export default async function handler(
         `${keyPrefix}bluesky:session:${session.blueskyDid}`,
       ]),
     });
-    if (!res.ok) return context.next();
+    if (!res.ok) return;
 
     const data = (await res.json()) as { result?: unknown[] };
     const [rawUser, rawBsky] = data.result ?? [];
     const cachedUser = parseJsonValue<CachedUserBootstrap>(rawUser);
     const cachedBsky = parseJsonValue<RawSavedBlueskySession>(rawBsky);
 
-    if (!cachedUser || !cachedBsky?.tokenSet?.access_token || !cachedBsky.tokenSet.aud || !cachedBsky.dpopJwk) {
-      return context.next();
+    if (
+      !cachedUser ||
+      !cachedBsky?.tokenSet?.access_token ||
+      !cachedBsky.tokenSet.aud ||
+      !cachedBsky.dpopJwk
+    ) {
+      return;
     }
 
     const exp = cachedBsky.tokenSet.expires_at;
     if (exp) {
       const expMs = Date.parse(exp);
       if (!Number.isFinite(expMs) || expMs <= Date.now() + EXPIRY_MARGIN_MS) {
-        // Token expired / expiring soon → fall through to Node.js for locked refresh.
-        return context.next();
+        // Token expired / expiring soon → pass through to Node.js for locked refresh.
+        return;
       }
     }
 
@@ -169,10 +174,12 @@ export default async function handler(
       },
     });
   } catch {
-    return context.next();
+    return;
   }
 }
 
 export const config = {
   path: "/api/bootstrap",
+  method: ["GET"],
+  onError: "bypass",
 };

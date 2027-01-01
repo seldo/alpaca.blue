@@ -2,15 +2,16 @@
   command = "npm run build"
   publish = "dist"
 
+[build.environment]
+  NETLIFY_NEXT_PLUGIN_SKIP = "true"
+
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
-[[edge_functions]]
-  path = "/api/bootstrap"
-  function = "bootstrap"
-
 # SPA fallback: any non-API, non-asset route serves the static App Shell.
+# (Edge function /api/bootstrap and Netlify Function /api/* match first via
+# their inline `export const config = { path: ... }` declarations.)
 [[redirects]]
   from = "/*"
   to = "/index.html"
