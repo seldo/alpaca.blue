@@ -2,7 +2,7 @@
   "name": "alpaca.blue",
   "short_name": "alpaca.blue",
   "description": "Your unified social timeline",
-  "start_url": "/",
+  "start_url": "/timeline",
   "display": "standalone",
   "background_color": "#FFFFFF",
   "theme_color": "#008DFF",

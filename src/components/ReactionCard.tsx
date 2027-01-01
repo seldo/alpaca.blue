@@ -1,5 +1,7 @@
 "use client";
 
+import { memo } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { ReactionGroup, Reactor } from "@/lib/reactions";
 
@@ -99,7 +101,7 @@ const ICON_COLORS: Record<ReactionGroup["reactionType"], string> = {
   quote:  "var(--color-text-muted, #888)",
 };
 
-export function ReactionCard({ group }: { group: ReactionGroup }) {
+export const ReactionCard = memo(function ReactionCard({ group }: { group: ReactionGroup }) {
   const router = useRouter();
 
   const content = (
@@ -115,19 +117,27 @@ export function ReactionCard({ group }: { group: ReactionGroup }) {
           <div className="reaction-card-avatars">
             {group.reactors.slice(0, 5).map((r, i) => {
               const img = r.avatarUrl ? (
-                <img src={r.avatarUrl} alt={r.displayName || r.handle} className="reaction-card-avatar" />
+                <img
+                  src={r.avatarUrl}
+                  alt={r.displayName || r.handle}
+                  className="reaction-card-avatar"
+                  width={28}
+                  height={28}
+                  loading="lazy"
+                  decoding="async"
+                />
               ) : (
                 <div className="reaction-card-avatar reaction-card-avatar-placeholder" />
               );
               return (
-                <a
+                <Link
                   key={i}
                   href={reactorProfileUrl(r, group.platform)}
                   onClick={(e) => e.stopPropagation()}
                   title={r.displayName || r.handle}
                 >
                   {img}
-                </a>
+                </Link>
               );
             })}
           </div>
@@ -159,4 +169,4 @@ export function ReactionCard({ group }: { group: ReactionGroup }) {
   }
 
   return content;
-}
+});

@@ -14,7 +14,9 @@ export async function GET() {
     const session = await requireSession();
     if (!session) return unauthorizedResponse();
 
-    const creds = await getBrokeredBlueskyCredentials(session.userId!);
+    const creds = await getBrokeredBlueskyCredentials(session.userId!, {
+      knownDid: session.blueskyDid,
+    });
     return NextResponse.json({ bluesky: creds });
   } catch (error) {
     console.error("[api/bluesky/credentials] error:", error);

@@ -1,18 +1,14 @@
 "use client";
 
-// Person view: all posts across a resolved person's linked identities. The
-// identity cards come from /api/graph/identities (matching data — server-owned),
-// but the posts are fetched client-side from each identity's author feed and
-// merged/deduped in the browser. No server posts route.
-
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { PostCard } from "@/components/PostCard";
-import { AppLayout } from "@/components/AppHeader";
+import { ProgressiveFeed } from "@/components/ProgressiveFeed";
 import { Avatar } from "@/components/Avatar";
 import { PullToRefresh } from "@/components/PullToRefresh";
-import { BlueskyClient } from "@/lib/client/bluesky";
-import { getMastodonCredentials, type MastodonCredentials } from "@/lib/client/mastodon";
+import type { BlueskyClient } from "@/lib/client/bluesky";
+import type { MastodonCredentials } from "@/lib/client/mastodon";
+import { sharedClients } from "@/lib/client/clients";
 import { getIdentityMap, enrichAuthor, fetchPostsForIdentity } from "@/lib/client/identities";
 import { mergeTimeline } from "@/lib/client/dedup";
 import { likePost, repostPost } from "@/lib/client/actions";
@@ -48,31 +44,31 @@ export default function PersonPage() {
   const ready = useRef(false);
   const inFlight = useRef<Promise<void> | null>(null);
   const identitiesRef = useRef<Identity[]>([]);
-  const allPosts = useRef<ClientPost[]>([]); // accumulated across pages
-  const cursors = useRef<Record<number, string | null>>({}); // identityId → next cursor (null = exhausted)
+  const allPosts = useRef<ClientPost[]>([]);
+  const cursors = useRef<Record<number, string | null>>({});
 
-  // Fetches a page of every linked identity's feed and re-renders the merged
-  // view. reset=true clears accumulators and starts from the top.
   const fetchPage = useCallback(async (reset: boolean) => {
     const clients = { bluesky: bluesky.current, mastodon: masto.current };
-    const results = await Promise.all(
-      identitiesRef.current.map(async (i) => {
-        const cursor = reset ? undefined : cursors.current[i.id];
-        if (!reset && cursor === null) return { id: i.id, posts: [] as ClientPost[], cursor: null };
-        try {
-          const r = await fetchPostsForIdentity(i, clients, { cursor: cursor ?? undefined });
-          return { id: i.id, posts: r.posts, cursor: r.cursor };
-        } catch (err) {
-          console.error("[person] identity feed failed:", err);
-          return { id: i.id, posts: [] as ClientPost[], cursor: cursors.current[i.id] ?? null };
-        }
-      }),
-    );
+    const [results, map] = await Promise.all([
+      Promise.all(
+        identitiesRef.current.map(async (i) => {
+          const cursor = reset ? undefined : cursors.current[i.id];
+          if (!reset && cursor === null) return { id: i.id, posts: [] as ClientPost[], cursor: null };
+          try {
+            const r = await fetchPostsForIdentity(i, clients, { cursor: cursor ?? undefined });
+            return { id: i.id, posts: r.posts, cursor: r.cursor };
+          } catch (err) {
+            console.error("[person] identity feed failed:", err);
+            return { id: i.id, posts: [] as ClientPost[], cursor: cursors.current[i.id] ?? null };
+          }
+        }),
+      ),
+      getIdentityMap(),
+    ]);
     for (const res of results) {
       cursors.current[res.id] = res.cursor;
       allPosts.current.push(...res.posts);
     }
-    const map = await getIdentityMap();
     const all = [...allPosts.current];
     for (const p of all) enrichAuthor(p, map);
     all.sort(byFeedTimeDesc);
@@ -82,15 +78,20 @@ export default function PersonPage() {
 
   const doLoad = useCallback(async () => {
     try {
+      // Fetch clients and this single person's record in parallel (not the whole graph).
+      const [clients, identRes] = await Promise.all([
+        ready.current
+          ? Promise.resolve({ bluesky: bluesky.current, mastodon: masto.current })
+          : sharedClients(),
+        fetch(`/api/graph/identities?personId=${encodeURIComponent(personId)}`),
+      ]);
       if (!ready.current) {
-        masto.current = await getMastodonCredentials();
-        bluesky.current = await BlueskyClient.create();
+        bluesky.current = clients.bluesky;
+        masto.current = clients.mastodon;
         ready.current = true;
       }
-      // Identity cards + which identities belong to this person.
-      const identRes = await fetch("/api/graph/identities");
-      const identData = await identRes.json();
-      const person = identData.persons?.find((p: { id: number }) => p.id === parseInt(personId));
+      const identData = identRes.ok ? await identRes.json() : { person: null };
+      const person = identData.person;
       const personIdentities: Identity[] = person?.identities || [];
       setPersonName(person?.displayName || "Unknown");
       setIdentities(personIdentities);
@@ -106,8 +107,6 @@ export default function PersonPage() {
     }
   }, [personId, fetchPage]);
 
-  // Single-flight: a call while a load is running joins it instead of
-  // resolving instantly, so pull-to-refresh keeps spinning until it lands.
   const load = useCallback((): Promise<void> => {
     inFlight.current ??= doLoad().finally(() => { inFlight.current = null; });
     return inFlight.current;
@@ -125,13 +124,28 @@ export default function PersonPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  const actions: ClientActions = {
-    like: (post) => likePost(post, { bluesky: bluesky.current, mastodon: masto.current }),
-    repost: (post) => repostPost(post, { bluesky: bluesky.current, mastodon: masto.current }),
-  };
+  const actions = useMemo<ClientActions>(() => {
+    const getClients = async () => {
+      if (bluesky.current || masto.current) {
+        return { bluesky: bluesky.current, mastodon: masto.current };
+      }
+      return sharedClients();
+    };
+    return {
+      like: async (post) => likePost(post, await getClients()),
+      repost: async (post) => repostPost(post, await getClients()),
+    };
+  }, []);
+
+  const renderPost = useCallback(
+    (post: ClientPost) => (
+      <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
+    ),
+    [],
+  );
 
   return (
-    <AppLayout>
+    <>
       <PullToRefresh onRefresh={load} />
       <button className="back-btn" onClick={() => router.back()}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -181,23 +195,26 @@ export default function PersonPage() {
           <section className="section">
             <h2 className="section-title">Posts {posts.length > 0 && `(${posts.length})`}</h2>
             {posts.length === 0 && <p className="text-muted">No posts found for this person.</p>}
-            <ClientActionsContext.Provider value={actions}>
-              <div className="timeline-feed">
-                {posts.map((post) => (
-                  <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
-                ))}
-                {hasMore && (
-                  <div className="load-more">
-                    <button onClick={loadMore} disabled={loadingMore} className="btn btn-outline load-more-btn">
-                      {loadingMore ? "Loading..." : "Load more"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </ClientActionsContext.Provider>
+            {posts.length > 0 && (
+              <ClientActionsContext.Provider value={actions}>
+                <ProgressiveFeed
+                  items={posts}
+                  renderItem={renderPost}
+                  footer={
+                    hasMore ? (
+                      <div className="load-more">
+                        <button onClick={loadMore} disabled={loadingMore} className="btn btn-outline load-more-btn">
+                          {loadingMore ? "Loading..." : "Load more"}
+                        </button>
+                      </div>
+                    ) : null
+                  }
+                />
+              </ClientActionsContext.Provider>
+            )}
           </section>
         </>
       )}
-    </AppLayout>
+    </>
   );
 }

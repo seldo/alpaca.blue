@@ -8,12 +8,14 @@ import { resetSharedClients } from "./clients";
 import { resetIdentityMap } from "./identities";
 import { resetSettings } from "./settings";
 import { resetMirrorCache } from "./mirrors";
+import { resetBootstrapUser } from "./bootstrap";
 
 export async function clearLocalData(): Promise<void> {
   resetSharedClients();
   resetIdentityMap();
   resetSettings();
   resetMirrorCache();
+  resetBootstrapUser();
   try {
     sessionStorage.clear();
   } catch { /* ignore */ }

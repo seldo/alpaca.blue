@@ -2,7 +2,6 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { AppLayout } from "@/components/AppHeader";
 import { MastodonConnect } from "@/components/MastodonConnect";
 import { ConnectedAccount } from "@/components/ConnectedAccount";
 import { getSettings, updateSettings } from "@/lib/client/settings";
@@ -109,7 +108,7 @@ export default function SettingsPage() {
   const isFullySetUp = accounts.length >= 2 && accounts.every((a) => a.lastSyncAt !== null);
 
   return (
-    <AppLayout>
+    <>
       <button className="back-btn" onClick={() => router.back()}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M19 12H5" />
@@ -285,6 +284,6 @@ export default function SettingsPage() {
           </div>
         </section>
       )}
-    </AppLayout>
+    </>
   );
 }

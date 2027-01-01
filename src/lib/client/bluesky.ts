@@ -12,12 +12,10 @@
 // one-time-use Bluesky refresh token stays server-owned and serialized.
 
 import { secp256k1 } from "@noble/curves/secp256k1.js";
-import { RichText } from "@atproto/api";
 import type { ClientPost } from "./types";
 import type { RawReaction } from "@/lib/reactions";
 import { mapBlueskyFeedItem } from "./transform-bluesky";
 import { attachDedupeHashes } from "./dedup";
-import { expandBareDomains } from "@/lib/expand-bare-domains";
 
 export interface BlueskyPostParams {
   text: string;
@@ -27,13 +25,15 @@ export interface BlueskyPostParams {
   images?: { image: unknown; alt: string }[]; // blob refs from uploadBlob
 }
 
-interface BlueskyCredentials {
+export interface BlueskyCredentials {
   did: string;
   pdsUrl: string;
   accessToken: string;
   dpopPrivateJwk: JsonWebKey;
   expiresAt: string | null;
 }
+
+const textEncoder = new TextEncoder();
 
 // ── base64url + JWT helpers ────────────────────────────────
 
@@ -44,7 +44,7 @@ function b64url(buf: ArrayBuffer | Uint8Array): string {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 function b64urlText(s: string): string {
-  return b64url(new TextEncoder().encode(s));
+  return b64url(textEncoder.encode(s));
 }
 function b64urlToBytes(s: string): Uint8Array {
   const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
@@ -73,8 +73,24 @@ function firstLinkFacet(facets: any[] | undefined): string | undefined {
   return undefined;
 }
 async function sha256b64url(s: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(s));
   return b64url(digest);
+}
+
+function readStoredNonce(pdsUrl: string): string | null {
+  try {
+    return sessionStorage.getItem(`alpaca:dpop-nonce:${pdsUrl}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredNonce(pdsUrl: string, nonce: string): void {
+  try {
+    sessionStorage.setItem(`alpaca:dpop-nonce:${pdsUrl}`, nonce);
+  } catch {
+    // ignore storage quota / private-mode errors
+  }
 }
 
 // Reads the RFC 6750 error code out of a WWW-Authenticate challenge.
@@ -91,9 +107,13 @@ export class BlueskyClient {
   private publicJwk: JsonWebKey | null = null;
   private secpPriv: Uint8Array | null = null; // secp256k1 private scalar
   private webcryptoKey: CryptoKey | null = null; // P-256 signing key
-  // The PDS issues a rotating DPoP nonce; we echo the latest one back. Tracked
-  // in memory for the life of this client instance.
+  // The PDS issues a rotating DPoP nonce; we echo the latest one back. Persisted
+  // in sessionStorage per PDS so reloads skip the initial 401 handshake RTT.
   private nonce: string | null = null;
+  // Cached SHA-256(accessToken) for the DPoP `ath` claim (access token stays
+  // constant for ~1-2h, so hashing per request was wasted WebCrypto IPC).
+  private athToken: string | null = null;
+  private athValue: string | null = null;
   // In-flight token refresh, shared by every request that hits invalid_token.
   private refreshing: Promise<void> | null = null;
 
@@ -106,6 +126,22 @@ export class BlueskyClient {
 
   private constructor(creds: BlueskyCredentials) {
     this.creds = creds;
+    this.nonce = readStoredNonce(creds.pdsUrl);
+  }
+
+  // Seeds the shared client directly from SSR/bootstrap credentials, skipping
+  // the /api/bluesky/credentials round-trip on cold boot.
+  static seed(creds: BlueskyCredentials | null): void {
+    if (!creds || BlueskyClient.shared) return;
+    const p = (async () => {
+      const client = new BlueskyClient(creds);
+      await client.importKey();
+      return client;
+    })();
+    BlueskyClient.shared = p;
+    p.catch(() => {
+      if (BlueskyClient.shared === p) BlueskyClient.shared = null;
+    });
   }
 
   // Returns the shared client, loading credentials and importing the DPoP key
@@ -168,16 +204,24 @@ export class BlueskyClient {
     let sig: Uint8Array;
     if (this.alg === "ES256K") {
       // prehash:true → noble applies secp256k1's SHA-256; lowS:true canonicalizes.
-      sig = secp256k1.sign(new TextEncoder().encode(signingInput), this.secpPriv!, { lowS: true, prehash: true });
+      sig = secp256k1.sign(textEncoder.encode(signingInput), this.secpPriv!, { lowS: true, prehash: true });
     } else {
       const raw = await crypto.subtle.sign(
         { name: "ECDSA", hash: "SHA-256" },
         this.webcryptoKey!,
-        new TextEncoder().encode(signingInput),
+        textEncoder.encode(signingInput),
       );
       sig = new Uint8Array(raw);
     }
     return `${signingInput}.${b64url(sig)}`;
+  }
+
+  private async getAth(accessToken: string): Promise<string> {
+    if (this.athToken === accessToken && this.athValue) return this.athValue;
+    const val = await sha256b64url(accessToken);
+    this.athToken = accessToken;
+    this.athValue = val;
+    return val;
   }
 
   private async makeProof(method: string, url: URL, accessToken: string): Promise<string> {
@@ -186,7 +230,7 @@ export class BlueskyClient {
       htm: method,
       htu: url.origin + url.pathname, // RFC 9449: no query/fragment
       iat: Math.floor(Date.now() / 1000),
-      ath: await sha256b64url(accessToken),
+      ath: await this.getAth(accessToken),
     };
     if (this.nonce) payload.nonce = this.nonce;
     return this.signJwt({ typ: "dpop+jwt", alg: this.alg, jwk: this.publicJwk! }, payload);
@@ -222,7 +266,10 @@ export class BlueskyClient {
     const res = await fetch(url.toString(), { method, headers, body });
 
     const nonce = res.headers.get("DPoP-Nonce");
-    if (nonce) this.nonce = nonce;
+    if (nonce && nonce !== this.nonce) {
+      this.nonce = nonce;
+      writeStoredNonce(this.creds.pdsUrl, nonce);
+    }
 
     if (res.status === 401 && depth < 4) {
       const err = wwwAuthError(res);
@@ -279,15 +326,6 @@ export class BlueskyClient {
     return (await res.json()).did;
   }
 
-  // Minimal agent shim for RichText.detectFacets — it only calls resolveHandle.
-  private facetAgent() {
-    return {
-      resolveHandle: async ({ handle }: { handle: string }) => ({
-        data: { did: await this.resolveHandle(handle) },
-      }),
-    };
-  }
-
   async uploadBlob(file: File): Promise<unknown> {
     return this.uploadBlobBytes(new Uint8Array(await file.arrayBuffer()), file.type);
   }
@@ -326,19 +364,22 @@ export class BlueskyClient {
     }
   }
 
-  // Creates a feed post. Detects facets (URLs / #tags / @mentions) in the
-  // browser via RichText, and — for a bare-link post (no images/quote) — attaches
-  // a rich link-preview card (metadata from the server, thumb uploaded here).
-  // Bluesky allows one embed per post, so images > quote > link card.
+  // Creates a feed post. Lazily loads the facet detector + TLD list so read-only
+  // feed loads never download or parse them. For bare-link posts (no images/quote),
+  // attaches a rich link-preview card. Bluesky allows one embed per post, so
+  // images > quote > link card.
   async post(params: BlueskyPostParams): Promise<{ uri: string; cid: string }> {
-    const rt = new RichText({ text: expandBareDomains(params.text.trim()) });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await rt.detectFacets(this.facetAgent() as any);
+    const [{ detectBlueskyFacets }, { expandBareDomains }] = await Promise.all([
+      import("./richtext"),
+      import("@/lib/expand-bare-domains"),
+    ]);
+    const text = expandBareDomains(params.text.trim());
+    const facets = await detectBlueskyFacets(text, (h) => this.resolveHandle(h));
 
     const record: Record<string, unknown> = {
       $type: "app.bsky.feed.post",
-      text: rt.text,
-      facets: rt.facets,
+      text,
+      facets,
       createdAt: new Date().toISOString(),
     };
     if (params.replyTo) {
@@ -352,7 +393,7 @@ export class BlueskyClient {
         record: { uri: params.quote.uri, cid: params.quote.cid },
       };
     } else {
-      const linkUri = firstLinkFacet(rt.facets);
+      const linkUri = firstLinkFacet(facets);
       if (linkUri) {
         const external = await this.buildExternalEmbed(linkUri);
         if (external) record.embed = external;
@@ -487,50 +528,33 @@ export class BlueskyClient {
     if (!res.ok) throw new Error(`deleteRecord failed: ${res.status}`);
   }
 
-  // Fetches mentions/replies/quotes from notifications, hydrates the referenced
-  // posts (getPosts, 25 at a time), and maps them as mention ClientPosts. Mirrors
-  // the server's fetchAndStoreBlueskyMentions, but uses the fully-hydrated post
-  // views directly so counts + viewer state come along for free.
-  async getMentions(limit = 50): Promise<ClientPost[]> {
-    const res = await this.request(
-      "GET",
-      `/xrpc/app.bsky.notification.listNotifications?limit=${limit}`,
-    );
-    if (!res.ok) throw new Error(`Bluesky listNotifications failed: ${res.status}`);
-    const data = await res.json();
-    const notifs = (data.notifications || []) as Array<{ reason: string; uri: string }>;
-    const uris = [
-      ...new Set(
-        notifs
-          .filter((n) => n.reason === "mention" || n.reason === "reply" || n.reason === "quote")
-          .map((n) => n.uri),
-      ),
-    ];
+  // Hydrates up to N AT URIs via getPosts in parallel 25-item batches.
+  private async fetchPostsBatch(
+    uris: string[],
+  ): Promise<Parameters<typeof mapBlueskyFeedItem>[0]["post"][]> {
     if (uris.length === 0) return [];
-
-    const posts: Parameters<typeof mapBlueskyFeedItem>[0]["post"][] = [];
-    for (let i = 0; i < uris.length; i += 25) {
-      const qs = uris.slice(i, i + 25).map((u) => `uris[]=${encodeURIComponent(u)}`).join("&");
-      const r = await this.request("GET", `/xrpc/app.bsky.feed.getPosts?${qs}`);
-      if (!r.ok) continue;
-      const pd = await r.json();
-      posts.push(...(pd.posts || []));
-    }
-
-    const mapped = posts.map((post) => {
-      const cp = mapBlueskyFeedItem({ post });
-      cp.replyToMe = !!cp.replyToId;
-      return cp;
-    });
-    return attachDedupeHashes(mapped);
+    const chunks: string[][] = [];
+    for (let i = 0; i < uris.length; i += 25) chunks.push(uris.slice(i, i + 25));
+    const batches = await Promise.all(
+      chunks.map(async (chunk) => {
+        const qs = chunk.map((u) => `uris[]=${encodeURIComponent(u)}`).join("&");
+        const r = await this.request("GET", `/xrpc/app.bsky.feed.getPosts?${qs}`);
+        if (!r.ok) return [];
+        const pd = await r.json();
+        return (pd.posts || []) as Parameters<typeof mapBlueskyFeedItem>[0]["post"][];
+      }),
+    );
+    return batches.flat();
   }
 
-  // Fetches like/repost/follow notifications (plus likes/reposts of the viewer's
-  // reposts, the *-via-repost reasons) as RawReactions. Subject post text
-  // (for like/repost) is hydrated via getPosts; subjectUrl points at the post on
-  // bsky.app (we have no internal post id client-side). Reactor identity links
-  // are left null — ReactionCard routes those through /identities/lookup.
-  async getReactions(limit = 50): Promise<RawReaction[]> {
+  // Fetches mentions/replies/quotes AND like/repost/follow reactions in a SINGLE
+  // listNotifications call, then hydrates all referenced post URIs in parallel
+  // 25-item getPosts batches. Eliminates the duplicate listNotifications call and
+  // serial hydration loops when rendering the Mentions feed.
+  async getMentionsAndReactions(limit = 50): Promise<{
+    mentions: ClientPost[];
+    reactions: RawReaction[];
+  }> {
     const res = await this.request(
       "GET",
       `/xrpc/app.bsky.notification.listNotifications?limit=${limit}`,
@@ -539,20 +563,34 @@ export class BlueskyClient {
     const data = await res.json();
     const notifs = (data.notifications || []) as Array<{
       reason: string;
+      uri: string;
       reasonSubject?: string;
       record?: { subject?: { uri?: string } };
       author: { did: string; handle: string; displayName?: string; avatar?: string };
       indexedAt: string;
     }>;
-    const reasons = new Set(["like", "repost", "follow", "like-via-repost", "repost-via-repost"]);
-    const reacts = notifs.filter((n) => reasons.has(n.reason));
-    // For *-via-repost, reasonSubject is the viewer's repost record; the post
-    // itself is the like/repost record's own subject.
+
+    const mentionUris = [
+      ...new Set(
+        notifs
+          .filter((n) => n.reason === "mention" || n.reason === "reply" || n.reason === "quote")
+          .map((n) => n.uri),
+      ),
+    ];
+
+    const reactionReasons = new Set([
+      "like",
+      "repost",
+      "follow",
+      "like-via-repost",
+      "repost-via-repost",
+    ]);
+    const reacts = notifs.filter((n) => reactionReasons.has(n.reason));
     const subjectOf = (n: (typeof reacts)[number]) =>
       n.reason.endsWith("-via-repost") ? n.record?.subject?.uri : n.reasonSubject;
 
-    // Only post URIs: likes can also target starter packs / feeds / lists, and
-    // the appview 500s the whole getPosts batch if any URI isn't a post.
+    // Only post URIs: likes can target starter packs / feeds / lists, and the
+    // appview 500s the whole getPosts batch if any URI isn't a post.
     const subjectUris = [
       ...new Set(
         reacts
@@ -560,30 +598,31 @@ export class BlueskyClient {
           .filter((u): u is string => !!u && u.includes("/app.bsky.feed.post/")),
       ),
     ];
-    const subjects = new Map<string, { text: string; url: string }>();
-    for (let i = 0; i < subjectUris.length; i += 25) {
-      const qs = subjectUris.slice(i, i + 25).map((u) => `uris[]=${encodeURIComponent(u)}`).join("&");
-      const r = await this.request("GET", `/xrpc/app.bsky.feed.getPosts?${qs}`);
-      if (!r.ok) continue;
-      const pd = await r.json();
-      for (const p of pd.posts || []) {
-        const rkey = p.uri.split("/").pop();
-        subjects.set(p.uri, {
-          text: p.record?.text || "",
-          url: `https://bsky.app/profile/${p.author.handle}/post/${rkey}`,
-        });
-      }
+
+    // Hydrate both sets in a single deduplicated parallel batch.
+    const allUris = [...new Set([...mentionUris, ...subjectUris])];
+    const hydrated = await this.fetchPostsBatch(allUris);
+    const byUri = new Map(hydrated.map((p) => [p.uri, p]));
+
+    const mentionPosts: ClientPost[] = [];
+    for (const uri of mentionUris) {
+      const post = byUri.get(uri);
+      if (!post) continue;
+      const cp = mapBlueskyFeedItem({ post });
+      cp.replyToMe = !!cp.replyToId;
+      mentionPosts.push(cp);
     }
 
-    return reacts.map((n) => {
+    const reactions: RawReaction[] = reacts.map((n) => {
       const subjectId = subjectOf(n) ?? null;
-      const subj = subjectId ? subjects.get(subjectId) : undefined;
+      const p = subjectId ? byUri.get(subjectId) : undefined;
+      const rkey = p?.uri.split("/").pop();
       return {
         platform: "bluesky" as const,
         reactionType: n.reason.replace("-via-repost", "") as "like" | "repost" | "follow",
         subjectId,
-        subjectExcerpt: subj?.text ?? null,
-        subjectUrl: subj?.url ?? null,
+        subjectExcerpt: p ? p.record?.text || "" : null,
+        subjectUrl: p && rkey ? `https://bsky.app/profile/${p.author.handle}/post/${rkey}` : null,
         viaRepost: n.reason.endsWith("-via-repost"),
         reactor: {
           handle: n.author.handle,
@@ -596,5 +635,18 @@ export class BlueskyClient {
         reactedAt: n.indexedAt,
       };
     });
+
+    return {
+      mentions: await attachDedupeHashes(mentionPosts),
+      reactions,
+    };
+  }
+
+  async getMentions(limit = 50): Promise<ClientPost[]> {
+    return (await this.getMentionsAndReactions(limit)).mentions;
+  }
+
+  async getReactions(limit = 50): Promise<RawReaction[]> {
+    return (await this.getMentionsAndReactions(limit)).reactions;
   }
 }

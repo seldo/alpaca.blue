@@ -1,9 +1,21 @@
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { connectedAccounts, platformIdentities } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { requireSession, unauthorizedResponse } from "@/lib/session";
-import { extractBannerUrl } from "@/lib/profile-meta";
+
+const bannerUrlExpr = sql<string | null>`CASE
+  WHEN ${connectedAccounts.platform} = 'bluesky'
+    THEN JSON_UNQUOTE(JSON_EXTRACT(${platformIdentities.rawProfile}, '$.banner'))
+  WHEN ${connectedAccounts.platform} = 'mastodon'
+    THEN JSON_UNQUOTE(JSON_EXTRACT(${platformIdentities.rawProfile}, '$.header'))
+  ELSE NULL
+END`;
+
+function cleanBanner(url: string | null): string | null {
+  if (!url || url === "null" || url.endsWith("/headers/original/missing.png")) return null;
+  return url;
+}
 
 export async function GET() {
   try {
@@ -11,8 +23,8 @@ export async function GET() {
     if (!session) return unauthorizedResponse();
     const userId = session.userId!;
 
-    // Pull the connected accounts and join the matching platformIdentity row
-    // for each so the client gets bio + banner + avatar in one round-trip.
+    // Pull the connected accounts and join only the needed identity columns
+    // (extracting bannerUrl in SQL so rawProfile LONGTEXT never crosses the wire).
     const rows = await db
       .select({
         id: connectedAccounts.id,
@@ -20,7 +32,11 @@ export async function GET() {
         handle: connectedAccounts.handle,
         lastSyncAt: connectedAccounts.lastSyncAt,
         createdAt: connectedAccounts.createdAt,
-        identity: platformIdentities,
+        displayName: platformIdentities.displayName,
+        avatarUrl: platformIdentities.avatarUrl,
+        bio: platformIdentities.bio,
+        profileUrl: platformIdentities.profileUrl,
+        rawBanner: bannerUrlExpr,
       })
       .from(connectedAccounts)
       .leftJoin(
@@ -39,11 +55,11 @@ export async function GET() {
       handle: r.handle,
       lastSyncAt: r.lastSyncAt,
       createdAt: r.createdAt,
-      displayName: r.identity?.displayName ?? null,
-      avatarUrl: r.identity?.avatarUrl ?? null,
-      bio: r.identity?.bio ?? null,
-      bannerUrl: r.identity ? extractBannerUrl(r.platform, r.identity.rawProfile) : null,
-      profileUrl: r.identity?.profileUrl ?? null,
+      displayName: r.displayName ?? null,
+      avatarUrl: r.avatarUrl ?? null,
+      bio: r.bio ?? null,
+      bannerUrl: cleanBanner(r.rawBanner),
+      profileUrl: r.profileUrl ?? null,
     }));
 
     return NextResponse.json(accounts);
@@ -51,7 +67,7 @@ export async function GET() {
     console.error("[api/accounts] error:", error);
     return NextResponse.json(
       { error: "Failed to fetch accounts" },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }

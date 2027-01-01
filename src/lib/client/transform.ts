@@ -39,6 +39,10 @@ export interface MastodonStatus {
     url: string;
     preview_url?: string | null;
     description: string | null;
+    meta?: {
+      original?: { width?: number; height?: number };
+      small?: { width?: number; height?: number };
+    };
   }>;
 }
 
@@ -66,12 +70,17 @@ function handleOf(acct: string, instanceHost: string): string {
 function mapMedia(
   attachments: MastodonStatus["media_attachments"],
 ): MediaItem[] {
-  return attachments.map((m) => ({
-    type: m.type,
-    url: m.url,
-    alt: m.description || "",
-    thumbnailUrl: m.preview_url || undefined,
-  }));
+  return attachments.map((m) => {
+    const dims = m.meta?.original ?? m.meta?.small;
+    return {
+      type: m.type,
+      url: m.url,
+      alt: m.description || "",
+      thumbnailUrl: m.preview_url || undefined,
+      width: dims?.width,
+      height: dims?.height,
+    };
+  });
 }
 
 // Builds a QuotedPost for a native Mastodon 4.4+ quote, when accepted+included.

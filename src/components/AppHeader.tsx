@@ -3,35 +3,33 @@
 import { useState, useEffect, type ReactNode } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import { CreatePost, type ReplyTarget, type QuoteTarget } from "@/components/CreatePost";
+import dynamic from "next/dynamic";
+import type { ReplyTarget, QuoteTarget } from "@/components/CreatePost";
+import type { BootstrapPayload, BootstrapUser } from "@/lib/server-bootstrap";
+import { hydrateFromBootstrap, getCachedUser, fetchCurrentUser } from "@/lib/client/bootstrap";
 import { clearLocalData } from "@/lib/client/local-data";
 
-interface UserInfo {
-  id: number;
-  blueskyHandle: string;
-  displayName: string | null;
-  avatarUrl: string | null;
-  needsReauth?: boolean;
-}
-
-// Module-scope cache so the sidebar avatar/handle survive client-side
-// navigations between pages without flickering. AppLayout is rendered by
-// each page individually, so it remounts on every nav — without this
-// cache we'd refetch /api/auth/me from scratch and show an empty sidebar
-// for a frame.
-let cachedUser: UserInfo | null = null;
+// Lazy-load the composer (plus expandBareDomains + 17KB IANA TLD list) only
+// when the user opens Compose/Reply/Quote.
+const CreatePost = dynamic(
+  () => import("@/components/CreatePost").then((m) => m.CreatePost),
+  { ssr: false, loading: () => <div className="spinner-container"><div className="spinner" /></div> },
+);
 
 function getScreenTitle(pathname: string): string {
   if (pathname === "/profile") return "Profile";
-  if (pathname === "/timeline") return "Timeline";
+  if (pathname === "/timeline" || pathname === "/") return "Timeline";
   if (pathname.startsWith("/posts/")) return "Post";
   if (pathname === "/mentions") return "Mentions";
   if (pathname === "/identities") return "Identities";
   if (pathname.startsWith("/identities/")) return "Identity";
   if (pathname.startsWith("/persons/")) return "Person";
   if (pathname === "/settings") return "Settings";
-  if (pathname === "/") return "Home";
   return "alpaca.blue";
+}
+
+function isTimelineRoute(pathname: string): boolean {
+  return pathname === "/timeline" || pathname === "/";
 }
 
 // Tapping a bottombar tab while already on its route shouldn't be a no-op.
@@ -42,14 +40,28 @@ function sameRouteTapToRefresh(
   href: string,
   pathname: string,
 ) {
-  if (pathname !== href) return; // let Link navigate normally
+  const isSame = href === "/timeline" ? isTimelineRoute(pathname) : pathname === href;
+  if (!isSame) return; // let Link navigate normally
   e.preventDefault();
   window.scrollTo({ top: 0, behavior: "smooth" });
   window.dispatchEvent(new CustomEvent("feed:refresh"));
 }
 
-export function AppLayout({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<UserInfo | null>(cachedUser);
+export function AppLayout({
+  children,
+  bootstrap = null,
+}: {
+  children: ReactNode;
+  bootstrap?: BootstrapPayload | null;
+}) {
+  // Seed client singletons (IndexedDB userId, Bluesky/Mastodon credentials,
+  // slim identity map, settings) synchronously inside the lazy useState
+  // initializer so child feed hooks immediately read them on first mount
+  // without firing duplicate boot API calls.
+  const [user, setUser] = useState<BootstrapUser | null>(() => {
+    if (bootstrap) hydrateFromBootstrap(bootstrap);
+    return bootstrap?.user ?? getCachedUser();
+  });
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeReplyTo, setComposeReplyTo] = useState<ReplyTarget | undefined>(undefined);
   const [composeQuoteOf, setComposeQuoteOf] = useState<QuoteTarget | undefined>(undefined);
@@ -59,14 +71,11 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const screenTitle = getScreenTitle(pathname);
 
   useEffect(() => {
-    fetch("/api/auth/me")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        cachedUser = data;
-        setUser(data);
-      })
-      .catch(() => {});
-  }, []);
+    if (user) return;
+    fetchCurrentUser().then((data) => {
+      if (data) setUser(data);
+    });
+  }, [user]);
 
   // Listen for compose:open events fired by other components (e.g. PostCard
   // reply / quote buttons). detail.replyTo or detail.quoteOf is optional —
@@ -178,7 +187,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
     // cache to delete.
     await clearLocalData();
     await fetch("/api/auth/logout", { method: "POST" });
-    cachedUser = null;
+    setUser(null);
     router.push("/login");
   }
 
@@ -194,7 +203,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       <div className="app-layout-body">
       <aside className="app-sidebar">
         <div className="app-sidebar-top">
-          <Link href="/" className="app-sidebar-logo">
+          <Link href="/timeline" className="app-sidebar-logo">
             <img src="/logomark.svg" alt="" className="app-sidebar-logo-icon" />
             <img src="/logo-horizontal.svg" alt="alpaca.blue" className="app-sidebar-logo-full" />
           </Link>
@@ -216,7 +225,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           <nav className="app-sidebar-nav">
             <Link
               href="/timeline"
-              className={`app-sidebar-item${pathname === "/timeline" || pathname.startsWith("/posts/") ? " app-sidebar-active" : ""}`}
+              className={`app-sidebar-item${isTimelineRoute(pathname) || pathname.startsWith("/posts/") ? " app-sidebar-active" : ""}`}
               title="Timeline"
             >
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -313,7 +322,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         <div className="app-drawer-backdrop" onClick={() => setDrawerOpen(false)}>
           <nav className="app-drawer" onClick={(e) => e.stopPropagation()}>
             <div className="app-drawer-header">
-              <Link href="/" className="app-drawer-logo">
+              <Link href="/timeline" className="app-drawer-logo">
                 <img src="/logo-horizontal.svg" alt="alpaca.blue" />
               </Link>
               <button
@@ -338,7 +347,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
             )}
             <div className="app-drawer-items">
               <Link href="/profile" className={`app-drawer-item${pathname === "/profile" ? " app-drawer-active" : ""}`}>Profile</Link>
-              <Link href="/timeline" className={`app-drawer-item${pathname === "/timeline" || pathname.startsWith("/posts/") ? " app-drawer-active" : ""}`}>Timeline</Link>
+              <Link href="/timeline" className={`app-drawer-item${isTimelineRoute(pathname) || pathname.startsWith("/posts/") ? " app-drawer-active" : ""}`}>Timeline</Link>
               <Link href="/mentions" className={`app-drawer-item${pathname === "/mentions" ? " app-drawer-active" : ""}`}>Mentions</Link>
               <Link href="/identities" className={`app-drawer-item${pathname === "/identities" || pathname.startsWith("/persons/") || pathname.startsWith("/identities/") ? " app-drawer-active" : ""}`}>Identities</Link>
               <Link href="/settings" className={`app-drawer-item${pathname === "/settings" ? " app-drawer-active" : ""}`}>Settings</Link>
@@ -375,7 +384,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         <Link
           href="/timeline"
           prefetch
-          className={`app-bottombar-item${pathname === "/timeline" || pathname.startsWith("/posts/") ? " app-bottombar-active" : ""}`}
+          className={`app-bottombar-item${isTimelineRoute(pathname) || pathname.startsWith("/posts/") ? " app-bottombar-active" : ""}`}
           aria-label="Timeline"
           onClick={(e) => sameRouteTapToRefresh(e, "/timeline", pathname)}
         >

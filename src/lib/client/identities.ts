@@ -1,11 +1,10 @@
-// Client-side identity/person map. Downloads the server's matching results
-// (the one thing that genuinely lives on the server) once per session and uses
-// them to enrich posts and reactions: linking authors to their in-app identity
-// (/identities/:id) or resolved person (/persons/:id), and collapsing
-// cross-platform posts by the same person in the dedup pass.
+// Client-side identity/person map. Seeded from SSR bootstrap on cold boot (0
+// extra round-trips), or downloaded on demand via the slim projection
+// `/api/graph/identities?slim=1` after manual identity resolution.
 
 import type { ClientPost } from "./types";
 import type { Reactor } from "@/lib/reactions";
+import type { BootstrapIdentityData } from "@/lib/server-bootstrap";
 import { BlueskyClient } from "./bluesky";
 import { fetchMastodonAuthorStatuses, type MastodonCredentials } from "./mastodon";
 
@@ -21,8 +20,6 @@ export interface IdentityMap {
   myHandles: Set<string>;
 }
 
-type RawIdentity = { id: number; personId: number | null; handle: string };
-
 // Normalizes a handle for "is this me?" matching: lowercase, no leading @.
 // Bluesky handles are bare ("seldo.com"); Mastodon are "@user@instance".
 function normHandle(handle: string): string {
@@ -30,30 +27,60 @@ function normHandle(handle: string): string {
 }
 
 let mapPromise: Promise<IdentityMap> | null = null;
+let resolvedMap: IdentityMap | null = null;
 
-async function loadMap(): Promise<IdentityMap> {
+function buildMapFromSlim(data: {
+  persons?: Array<readonly [number, string | null]>;
+  identities?: Array<readonly [string, number, number | null]>;
+  myHandles?: string[];
+}): IdentityMap {
   const byHandle = new Map<string, IdentityInfo>();
   const myHandles = new Set<string>();
+  const personName = new Map<number, string | null>();
+  for (const [id, name] of data.persons || []) {
+    personName.set(id, name);
+  }
+  for (const [handle, id, personId] of data.identities || []) {
+    byHandle.set(handle, {
+      id,
+      personId,
+      personDisplayName: personId !== null ? personName.get(personId) ?? null : null,
+    });
+  }
+  for (const h of data.myHandles || []) {
+    if (h) myHandles.add(normHandle(h));
+  }
+  return { byHandle, myHandles };
+}
+
+// Synchronously seeds the identity map from SSR bootstrap data so the very
+// first IndexedDB paint has enrichment available with zero network wait.
+export function seedIdentityMap(data: BootstrapIdentityData): void {
+  if (resolvedMap) return;
+  const map = buildMapFromSlim(data);
+  resolvedMap = map;
+  mapPromise = Promise.resolve(map);
+}
+
+// Returns the already-resolved map synchronously if available, else null.
+export function peekIdentityMap(): IdentityMap | null {
+  return resolvedMap;
+}
+
+async function loadMap(): Promise<IdentityMap> {
   const [identitiesRes, accountsRes] = await Promise.allSettled([
-    fetch("/api/graph/identities"),
+    fetch("/api/graph/identities?slim=1"),
     fetch("/api/accounts"),
   ]);
+  let persons: Array<readonly [number, string | null]> = [];
+  let identities: Array<readonly [string, number, number | null]> = [];
+  const myHandles: string[] = [];
+
   try {
     if (identitiesRes.status === "fulfilled" && identitiesRes.value.ok) {
       const data = await identitiesRes.value.json();
-      const personName = new Map<number, string | null>();
-      for (const p of data.persons || []) personName.set(p.id, p.displayName ?? null);
-      const all: RawIdentity[] = [
-        ...(data.persons || []).flatMap((p: { identities?: RawIdentity[] }) => p.identities || []),
-        ...(data.unlinked || []),
-      ];
-      for (const i of all) {
-        byHandle.set(i.handle, {
-          id: i.id,
-          personId: i.personId ?? null,
-          personDisplayName: i.personId ? personName.get(i.personId) ?? null : null,
-        });
-      }
+      persons = data.persons || [];
+      identities = data.identities || [];
     }
   } catch (err) {
     console.error("[identities] map load failed:", err);
@@ -61,24 +88,27 @@ async function loadMap(): Promise<IdentityMap> {
   try {
     if (accountsRes.status === "fulfilled" && accountsRes.value.ok) {
       const accounts: Array<{ handle?: string }> = await accountsRes.value.json();
-      for (const a of accounts) if (a.handle) myHandles.add(normHandle(a.handle));
+      for (const a of accounts) if (a.handle) myHandles.push(a.handle);
     }
   } catch (err) {
     console.error("[identities] accounts load failed:", err);
   }
-  return { byHandle, myHandles };
+
+  const map = buildMapFromSlim({ persons, identities, myHandles });
+  resolvedMap = map;
+  return map;
 }
 
 // Cached for the session (the matching results change rarely). Pass force after
 // a manual re-resolve to pick up new links.
 export function getIdentityMap(force = false): Promise<IdentityMap> {
-  if (!mapPromise || force) mapPromise = loadMap();
+  if (!mapPromise || force) {
+    mapPromise = loadMap();
+  }
   return mapPromise;
 }
 
-// Links a post's author to its in-app identity + resolved person. Handles match
-// across platforms: Bluesky uses the plain handle, Mastodon uses @user@instance,
-// which is exactly how platformIdentities stores them.
+// Links a post's author to its in-app identity + resolved person.
 export function enrichAuthor(post: ClientPost, map: IdentityMap): void {
   if (!post.author) return;
   if (map.myHandles.has(normHandle(post.author.handle))) post.author.isSelf = true;
@@ -98,9 +128,6 @@ export function enrichReactor(reactor: Reactor, map: IdentityMap): void {
 }
 
 // Fetches a page of one linked identity's posts directly from its platform.
-// Returns the page + a cursor for the next page. Used by the person / identity
-// pages instead of a server posts route. Mastodon identities store the account
-// id in `did`.
 export async function fetchPostsForIdentity(
   identity: { platform: string; did: string | null; handle: string },
   clients: { bluesky: BlueskyClient | null; mastodon: MastodonCredentials | null },
@@ -121,4 +148,5 @@ export async function fetchPostsForIdentity(
 // Drops the cached map (logout / account change).
 export function resetIdentityMap(): void {
   mapPromise = null;
+  resolvedMap = null;
 }

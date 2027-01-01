@@ -9,6 +9,8 @@ export interface MediaItem {
   url: string;
   alt: string;
   thumbnailUrl?: string;
+  width?: number;
+  height?: number;
 }
 
 export interface QuotedPost {

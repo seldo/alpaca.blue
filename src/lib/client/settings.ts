@@ -9,6 +9,12 @@ const DEFAULTS: Settings = { repostFanout: true };
 
 let settingsPromise: Promise<Settings> | null = null;
 
+export function seedSettings(settings: Settings): void {
+  if (!settingsPromise) {
+    settingsPromise = Promise.resolve({ ...DEFAULTS, ...settings });
+  }
+}
+
 export function getSettings(): Promise<Settings> {
   if (!settingsPromise) {
     settingsPromise = fetch("/api/settings")

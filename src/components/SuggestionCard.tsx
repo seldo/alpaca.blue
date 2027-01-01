@@ -54,7 +54,7 @@ export function SuggestionCard({
       <div className="suggestion-pair">
         <div className="suggestion-profile">
           {bs?.avatarUrl && (
-            <img src={bs.avatarUrl} alt="" className="suggestion-avatar" />
+            <img src={bs.avatarUrl} alt="" className="suggestion-avatar" loading="lazy" decoding="async" />
           )}
           <div>
             <p className="suggestion-name">{bs?.displayName || bs?.handle}</p>
@@ -70,7 +70,7 @@ export function SuggestionCard({
 
         <div className="suggestion-profile">
           {ms?.avatarUrl && (
-            <img src={ms.avatarUrl} alt="" className="suggestion-avatar" />
+            <img src={ms.avatarUrl} alt="" className="suggestion-avatar" loading="lazy" decoding="async" />
           )}
           <div>
             <p className="suggestion-name">{ms?.displayName || ms?.handle}</p>

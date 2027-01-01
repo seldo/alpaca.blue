@@ -17,7 +17,7 @@ const poolConnection =
     database: process.env.DATABASE_NAME!,
     ssl: { rejectUnauthorized: false },
     waitForConnections: true,
-    connectionLimit: 2,
+    connectionLimit: 4,
   });
 
 if (process.env.NODE_ENV !== "production") {

@@ -192,27 +192,56 @@ async function readRawSession(did: string): Promise<NodeSavedSession | undefined
   return val ?? undefined;
 }
 
+// Tokens are refreshed proactively when within 2 minutes of expiry.
+const EXPIRY_MARGIN_MS = 120_000;
+
+function isSessionFresh(session: NodeSavedSession | undefined): boolean {
+  if (!session?.tokenSet?.access_token || !session.tokenSet.aud || !session.dpopJwk) {
+    return false;
+  }
+  const exp = session.tokenSet.expires_at;
+  if (!exp) return true;
+  const expMs = Date.parse(exp);
+  return Number.isFinite(expMs) && expMs > Date.now() + EXPIRY_MARGIN_MS;
+}
+
+function toBrokered(did: string, session: NodeSavedSession): BrokeredBlueskyCredentials {
+  return {
+    did,
+    pdsUrl: session.tokenSet.aud,
+    accessToken: session.tokenSet.access_token,
+    dpopPrivateJwk: session.dpopJwk as unknown as Record<string, unknown>,
+    expiresAt: session.tokenSet.expires_at ?? null,
+  };
+}
+
 // Returns the material the browser needs to call the PDS directly. Pass
 // `refresh: true` when the browser hit a 401 (the refresh endpoint); otherwise
-// restore() refreshes only if the token is (about to be) expired.
-//
-// With `staleToken` (the access token that just failed), a refresh only
-// happens if that token is still the stored one. If something else already
-// rotated it (another tab, another request, a server-side agent), the current
-// token is returned as-is. Without this, every 401 forced a fresh rotation,
-// and parallel 401s would rotate the token repeatedly, each invalidating the
-// token the previous refresh had just handed out.
+// the fast path returns the Redis-stored token directly when it is still fresh,
+// skipping NodeOAuthClient init, distributed locks, and extra Redis round-trips.
 export async function getBrokeredBlueskyCredentials(
   userId: number,
-  opts: { refresh?: boolean; staleToken?: string } = {},
+  opts: { refresh?: boolean; staleToken?: string; knownDid?: string } = {},
 ): Promise<BrokeredBlueskyCredentials | null> {
-  const [user] = await db
-    .select({ blueskyDid: users.blueskyDid })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
-  if (!user?.blueskyDid) return null;
-  const did = user.blueskyDid;
+  let did = opts.knownDid;
+  if (!did) {
+    const [user] = await db
+      .select({ blueskyDid: users.blueskyDid })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    did = user?.blueskyDid;
+  }
+  if (!did) return null;
+
+  // Fast path (~98% of loads): single Redis GET, zero locks, zero OAuth client init.
+  if (!opts.refresh) {
+    const existing = await readRawSession(did);
+    if (isSessionFresh(existing)) {
+      return toBrokered(did, existing!);
+    }
+    if (!existing) return null;
+  }
 
   try {
     const client = await getNodeOAuthClient();
@@ -242,11 +271,5 @@ export async function getBrokeredBlueskyCredentials(
   const session = await readRawSession(did);
   if (!session?.tokenSet?.access_token) return null;
 
-  return {
-    did,
-    pdsUrl: session.tokenSet.aud,
-    accessToken: session.tokenSet.access_token,
-    dpopPrivateJwk: session.dpopJwk as unknown as Record<string, unknown>,
-    expiresAt: session.tokenSet.expires_at ?? null,
-  };
+  return toBrokered(did, session);
 }

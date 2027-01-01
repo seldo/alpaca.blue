@@ -1,6 +1,7 @@
-// Client-side dedup + cross-post merge. Ported from src/lib/posts.ts. The hash
-// uses WebCrypto (crypto.subtle) instead of Node's crypto, but produces the
-// identical value (SHA-256 hex, first 16 chars) so client and server agree.
+// Client-side dedup + cross-post merge. Uses a fast synchronous 64-bit hash
+// (two independent FNV-1a/mix lanes → 16-char hex) instead of async WebCrypto
+// SHA-256 IPC, since dedup is 100% client-local and never needs cryptographic
+// preimage resistance.
 
 import type { ClientPost, CrossPost } from "./types";
 
@@ -16,33 +17,44 @@ function normalizeForDedup(content: string): string {
     .slice(0, 100);
 }
 
-export async function computeDedupeHash(content: string): Promise<string | null> {
-  const normalized = normalizeForDedup(content);
-  if (normalized.length === 0) return null;
-  const bytes = new TextEncoder().encode(normalized);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const hex = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return hex.slice(0, 16);
+// Fast synchronous 64-bit hash (cyrb53-style dual 32-bit state → 16 hex chars).
+function hash64Hex(str: string): string {
+  let h1 = 0xdeadbeef ^ str.length;
+  let h2 = 0x41c6ce57 ^ str.length;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return ((h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0"));
 }
 
-// Computes + assigns dedupe hashes for a batch of freshly-mapped posts (async,
-// WebCrypto). Mutates in place and returns the same array so callers can chain
-// into the store + merge. Shared by the Mastodon and Bluesky fetchers.
-export async function attachDedupeHashes(posts: ClientPost[]): Promise<ClientPost[]> {
-  await Promise.all(
-    posts.map(async (p) => {
-      p.dedupeHash = await computeDedupeHash(p.content || "");
-    }),
-  );
+export function computeDedupeHashSync(content: string): string | null {
+  const normalized = normalizeForDedup(content);
+  if (normalized.length === 0) return null;
+  return hash64Hex(normalized);
+}
+
+export async function computeDedupeHash(content: string): Promise<string | null> {
+  return computeDedupeHashSync(content);
+}
+
+// Computes + assigns dedupe hashes for a batch of freshly-mapped posts.
+// Runs synchronously (zero async WebCrypto IPC overhead) and mutates in place.
+export function attachDedupeHashes(posts: ClientPost[]): ClientPost[] {
+  for (const p of posts) {
+    if (!p.dedupeHash) {
+      p.dedupeHash = computeDedupeHashSync(p.content || "");
+    }
+  }
   return posts;
 }
 
 // Identifies the author for dedup. Resolved persons collapse across platforms
 // via personId; everyone else gets a per-handle key that can't match across
-// platforms. (The current user's own accounts collapse once person enrichment
-// lands; for now they key by handle like anyone else.)
+// platforms.
 function authorKeyFor(post: ClientPost): string {
   // The viewer's own accounts share one bucket so their cross-posts collapse
   // even before identity resolution links the accounts to a person.
@@ -51,11 +63,7 @@ function authorKeyFor(post: ClientPost): string {
   return `h:${post.author?.handle ?? "?"}`;
 }
 
-// Cross-posts only collapse when we're confident it's the same author: the hash
-// alone isn't enough, because two different accounts (or a fediverse bridge)
-// posting identical text would otherwise be mislabeled as "Also on …". So we
-// always gate on the author key — for cross-platform merges that means the two
-// identities must be linked to the same resolved person.
+// Cross-posts only collapse when we're confident it's the same author.
 function dedupSeenKey(hash: string, post: ClientPost): string {
   return `${hash}|${authorKeyFor(post)}`;
 }
@@ -72,15 +80,17 @@ function crossPostOf(post: ClientPost): CrossPost {
 }
 
 // Collapses cross-posted content into a single entry carrying `alsoPostedOn`.
-// `posts` must be pre-sorted newest-first. Posts merge only when both the
-// normalized-text hash and the author key match (see dedupSeenKey). When a pair
-// collides, the side with a native quoted post wins so the renderer can show the
-// inline quote card instead of a bare URL.
+// `posts` must be pre-sorted newest-first. Always resets `alsoPostedOn` on
+// entries before merging so repeated merges on in-memory posts never duplicate
+// mirrors.
 export function mergeTimeline(posts: ClientPost[]): ClientPost[] {
   const seen = new Map<string, number>();
   const result: ClientPost[] = [];
 
-  for (const post of posts) {
+  for (const raw of posts) {
+    // Shallow-copy with a fresh alsoPostedOn when reusing cached objects so
+    // re-merging doesn't mutate prior arrays or duplicate mirrors.
+    const post = raw.alsoPostedOn.length > 0 ? { ...raw, alsoPostedOn: [] } : raw;
     const hash = post.dedupeHash;
     const seenKey = hash ? dedupSeenKey(hash, post) : null;
 

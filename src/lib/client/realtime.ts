@@ -21,10 +21,16 @@ export interface RealtimeOptions {
   pollIntervalMs?: number;
 }
 
-// Resolves the instance's streaming WSS base. Prefers the instance-advertised
-// URL (v1 `urls.streaming_api` or v2 `configuration.urls.streaming`); falls back
-// to deriving wss from the instance host.
+// Resolves the instance's streaming WSS base. Caches the result per instance in
+// localStorage (streaming endpoints rarely change) so reloads skip the
+// /api/v1/instance pre-flight RTT before opening the socket.
 async function resolveStreamingUrl(creds: MastodonCredentials): Promise<string> {
+  const storageKey = `alpaca:masto-wss:${creds.instanceUrl}`;
+  try {
+    const cached = localStorage.getItem(storageKey);
+    if (cached) return cached;
+  } catch { /* ignore */ }
+
   const fallback = creds.instanceUrl.replace(/^http/, "ws").replace(/\/$/, "") + "/api/v1/streaming";
   try {
     const res = await fetch(`${creds.instanceUrl}/api/v1/instance`);
@@ -32,9 +38,11 @@ async function resolveStreamingUrl(creds: MastodonCredentials): Promise<string> 
       const data = await res.json();
       const base: string | undefined = data?.urls?.streaming_api || data?.configuration?.urls?.streaming;
       if (base) {
-        return base.includes("/api/v1/streaming")
+        const resolved = base.includes("/api/v1/streaming")
           ? base
           : base.replace(/\/$/, "") + "/api/v1/streaming";
+        try { localStorage.setItem(storageKey, resolved); } catch { /* ignore */ }
+        return resolved;
       }
     }
   } catch {

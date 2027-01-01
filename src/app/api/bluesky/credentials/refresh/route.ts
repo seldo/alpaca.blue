@@ -17,7 +17,11 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => null);
     const staleToken = typeof body?.staleToken === "string" ? body.staleToken : undefined;
 
-    const creds = await getBrokeredBlueskyCredentials(session.userId!, { refresh: true, staleToken });
+    const creds = await getBrokeredBlueskyCredentials(session.userId!, {
+      refresh: true,
+      staleToken,
+      knownDid: session.blueskyDid,
+    });
     if (!creds) {
       return NextResponse.json({ error: "Session expired" }, { status: 401 });
     }

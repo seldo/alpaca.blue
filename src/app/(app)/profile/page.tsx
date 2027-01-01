@@ -1,18 +1,16 @@
 "use client";
 
-// The user's own posts feed, powered by the client pipeline: own Bluesky author
-// feed + own Mastodon statuses, merged + deduped in the browser with cursor
-// pagination. The header/bio chrome still comes from /api/accounts + /api/auth/me
-// (account metadata — small, server-owned). No server posts route.
-
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { PostCard } from "@/components/PostCard";
-import { AppLayout } from "@/components/AppHeader";
+import { ProgressiveFeed } from "@/components/ProgressiveFeed";
 import { PullToRefresh } from "@/components/PullToRefresh";
-import { BlueskyClient } from "@/lib/client/bluesky";
-import { getMastodonCredentials, fetchMastodonAuthorStatuses, type MastodonCredentials } from "@/lib/client/mastodon";
-import { getIdentityMap, enrichAuthor } from "@/lib/client/identities";
+import type { BlueskyClient } from "@/lib/client/bluesky";
+import { fetchMastodonAuthorStatuses, type MastodonCredentials } from "@/lib/client/mastodon";
+import { sharedClients } from "@/lib/client/clients";
+import { getIdentityMap, peekIdentityMap, enrichAuthor } from "@/lib/client/identities";
+import { getCachedUser, fetchCurrentUser } from "@/lib/client/bootstrap";
+import { getRecent, putPosts } from "@/lib/client/store";
 import { mergeTimeline } from "@/lib/client/dedup";
 import { likePost, repostPost } from "@/lib/client/actions";
 import { ClientActionsContext, type ClientActions } from "@/lib/client/ClientActionsContext";
@@ -38,7 +36,7 @@ interface Account {
 
 export default function ProfilePage() {
   const router = useRouter();
-  const [user, setUser] = useState<UserInfo | null>(null);
+  const [user, setUser] = useState<UserInfo | null>(getCachedUser);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [posts, setPosts] = useState<ClientPost[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,7 +48,7 @@ export default function ProfilePage() {
   const masto = useRef<MastodonCredentials | null>(null);
   const ready = useRef(false);
   const allPosts = useRef<ClientPost[]>([]);
-  const bskyCursor = useRef<string | null | undefined>(undefined); // null = exhausted
+  const bskyCursor = useRef<string | null | undefined>(undefined);
   const mastoCursor = useRef<string | null | undefined>(undefined);
   const inFlight = useRef<Promise<void> | null>(null);
 
@@ -64,8 +62,6 @@ export default function ProfilePage() {
     }
   }, []);
 
-  // Fetches a page of own posts from each platform and re-renders the merged
-  // view. reset clears accumulators and starts from the top.
   const fetchPage = useCallback(async (reset: boolean) => {
     if (reset) {
       allPosts.current = [];
@@ -77,45 +73,52 @@ export default function ProfilePage() {
     if (bluesky.current && (reset || bskyCursor.current !== null)) {
       const cursor = reset ? undefined : bskyCursor.current ?? undefined;
       tasks.push(
-        bluesky.current.getAuthorFeed(bluesky.current.did, { cursor }).then((r) => {
-          bskyCursor.current = r.cursor;
-          allPosts.current.push(...r.posts);
-        }).catch((e) => console.error("[profile] bluesky feed failed:", e)),
+        bluesky.current
+          .getAuthorFeed(bluesky.current.did, { cursor })
+          .then((r) => {
+            bskyCursor.current = r.cursor;
+            allPosts.current.push(...r.posts);
+          })
+          .catch((e) => console.error("[profile] bluesky feed failed:", e)),
       );
     }
     if (masto.current?.accountId && (reset || mastoCursor.current !== null)) {
       const maxId = reset ? undefined : mastoCursor.current ?? undefined;
       const creds = masto.current;
       tasks.push(
-        fetchMastodonAuthorStatuses(creds, creds.accountId!, { maxId }).then((r) => {
-          mastoCursor.current = r.cursor;
-          allPosts.current.push(...r.posts);
-        }).catch((e) => console.error("[profile] mastodon feed failed:", e)),
+        fetchMastodonAuthorStatuses(creds, creds.accountId!, { maxId })
+          .then((r) => {
+            mastoCursor.current = r.cursor;
+            allPosts.current.push(...r.posts);
+          })
+          .catch((e) => console.error("[profile] mastodon feed failed:", e)),
       );
     }
-    await Promise.all(tasks);
+    const [, map] = await Promise.all([Promise.all(tasks), getIdentityMap()]);
 
-    const map = await getIdentityMap();
     const all = [...allPosts.current];
     for (const p of all) enrichAuthor(p, map);
     all.sort(byFeedTimeDesc);
     setPosts(mergeTimeline(all));
     setHasMore(
       (!!bluesky.current && bskyCursor.current !== null) ||
-      (!!masto.current?.accountId && mastoCursor.current !== null),
+        (!!masto.current?.accountId && mastoCursor.current !== null),
     );
+    if (reset && all.length > 0) {
+      void putPosts(all, "profile").catch(() => {});
+    }
   }, []);
 
   const doRefreshPosts = useCallback(async () => {
     setFetching(true);
     try {
       if (!ready.current) {
-        masto.current = await getMastodonCredentials();
-        bluesky.current = await BlueskyClient.create();
+        const c = await sharedClients();
+        bluesky.current = c.bluesky;
+        masto.current = c.mastodon;
         ready.current = true;
       }
-      await fetchPage(true);
-      await fetchAccounts();
+      await Promise.all([fetchPage(true), fetchAccounts()]);
     } catch (err) {
       console.error("Profile refresh error:", err);
     } finally {
@@ -124,27 +127,38 @@ export default function ProfilePage() {
     }
   }, [fetchPage, fetchAccounts]);
 
-  // Single-flight: a call while a load is running joins it instead of
-  // resolving instantly, so pull-to-refresh keeps spinning until it lands.
   const refreshPosts = useCallback((): Promise<void> => {
     inFlight.current ??= doRefreshPosts().finally(() => { inFlight.current = null; });
     return inFlight.current;
   }, [doRefreshPosts]);
 
   useEffect(() => {
-    fetch("/api/auth/me").then((r) => (r.ok ? r.json() : null)).then(setUser).catch(() => {});
-    fetchAccounts();
-    refreshPosts();
-  }, [refreshPosts, fetchAccounts]);
+    let cancelled = false;
+    if (!user) {
+      fetchCurrentUser().then((u) => { if (!cancelled && u) setUser(u); });
+    }
+    // Paint cached profile posts from IndexedDB while network fetches in parallel.
+    getRecent(100, null, "profile")
+      .then((cached) => {
+        if (cancelled || cached.length === 0 || allPosts.current.length > 0) return;
+        const map = peekIdentityMap();
+        if (map) for (const p of cached) enrichAuthor(p, map);
+        setPosts(mergeTimeline(cached));
+        setLoading(false);
+      })
+      .catch(() => {});
+    void refreshPosts();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshPosts]);
 
-  // Pull in the user's own post after composing.
   useEffect(() => {
     function handler() { setTimeout(refreshPosts, 1000); }
     window.addEventListener("posts:created", handler);
     return () => window.removeEventListener("posts:created", handler);
   }, [refreshPosts]);
 
-  async function loadMore() {
+  const loadMore = useCallback(async () => {
     if (!hasMore || loadingMore) return;
     setLoadingMore(true);
     try {
@@ -152,16 +166,31 @@ export default function ProfilePage() {
     } finally {
       setLoadingMore(false);
     }
-  }
+  }, [hasMore, loadingMore, fetchPage]);
 
-  const actions: ClientActions = {
-    like: (post) => likePost(post, { bluesky: bluesky.current, mastodon: masto.current }),
-    repost: (post) => repostPost(post, { bluesky: bluesky.current, mastodon: masto.current }),
-  };
+  const actions = useMemo<ClientActions>(() => {
+    const getClients = async () => {
+      if (bluesky.current || masto.current) {
+        return { bluesky: bluesky.current, mastodon: masto.current };
+      }
+      return sharedClients();
+    };
+    return {
+      like: async (post) => likePost(post, await getClients()),
+      repost: async (post) => repostPost(post, await getClients()),
+    };
+  }, []);
+
+  const renderPost = useCallback(
+    (post: ClientPost) => (
+      <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
+    ),
+    [],
+  );
 
   return (
-    <AppLayout>
-      <PullToRefresh onRefresh={refreshPosts} />
+    <>
+      <PullToRefresh onRefresh={refreshPosts} refreshing={fetching} />
       <button className="back-btn" onClick={() => router.back()}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M19 12H5" />
@@ -175,7 +204,7 @@ export default function ProfilePage() {
         <ProfileBioBlock key={`${a.platform}-${a.handle}`} account={a} />
       ) : null)}
 
-      {(loading || fetching) && (
+      {loading && (
         <div className="spinner-container"><div className="spinner" /></div>
       )}
 
@@ -185,29 +214,27 @@ export default function ProfilePage() {
         </p>
       )}
 
-      {!loading && (
+      {!loading && posts.length > 0 && (
         <ClientActionsContext.Provider value={actions}>
-          <div className="timeline-feed">
-            {posts.map((post) => (
-              <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
-            ))}
-            {hasMore && (
-              <div className="load-more">
-                <button onClick={loadMore} disabled={loadingMore} className="btn btn-outline load-more-btn">
-                  {loadingMore ? "Loading..." : "Load more"}
-                </button>
-              </div>
-            )}
-          </div>
+          <ProgressiveFeed
+            items={posts}
+            renderItem={renderPost}
+            footer={
+              hasMore ? (
+                <div className="load-more">
+                  <button onClick={loadMore} disabled={loadingMore} className="btn btn-outline load-more-btn">
+                    {loadingMore ? "Loading..." : "Load more"}
+                  </button>
+                </div>
+              ) : null
+            }
+          />
         </ClientActionsContext.Provider>
       )}
-    </AppLayout>
+    </>
   );
 }
 
-// Picks the Bluesky banner if present (it's the login platform); falls back
-// to Mastodon's. The banner is purely decorative — alt text is intentional
-// and empty so screen readers skip it.
 function ProfileHeader({ user, accounts }: { user: UserInfo | null; accounts: Account[] }) {
   const banner =
     accounts.find((a) => a.platform === "bluesky")?.bannerUrl ??
@@ -223,7 +250,7 @@ function ProfileHeader({ user, accounts }: { user: UserInfo | null; accounts: Ac
       )}
       <div className="profile-header">
         {user?.avatarUrl && (
-          <img src={user.avatarUrl} alt="" className="profile-avatar" />
+          <img src={user.avatarUrl} alt="" className="profile-avatar" decoding="async" />
         )}
         <div className="profile-info">
           <h1 className="profile-displayname">{user?.displayName || user?.blueskyHandle}</h1>
@@ -243,9 +270,6 @@ function ProfileHeader({ user, accounts }: { user: UserInfo | null; accounts: Ac
   );
 }
 
-// Mastodon bios arrive as HTML (links, mentions); Bluesky bios are plain text
-// with newlines. Render each accordingly so links keep working on Mastodon
-// and line breaks are preserved on Bluesky.
 function ProfileBioBlock({ account }: { account: Account }) {
   if (!account.bio) return null;
   return (
@@ -257,10 +281,7 @@ function ProfileBioBlock({ account }: { account: Account }) {
         <span className="profile-bio-handle">{account.handle}</span>
       </div>
       {account.platform === "mastodon" ? (
-        <SafeHtml
-          className="profile-bio-content"
-          html={account.bio}
-        />
+        <SafeHtml className="profile-bio-content" html={account.bio} />
       ) : (
         <p className="profile-bio-content profile-bio-content-text">{account.bio}</p>
       )}

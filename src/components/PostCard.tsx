@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { memo, useState, useCallback, useEffect, useMemo, useRef } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Avatar } from "@/components/Avatar";
 import { useClientActions } from "@/lib/client/ClientActionsContext";
@@ -81,15 +82,51 @@ interface MediaItem {
   url: string;
   alt: string;
   thumbnailUrl?: string;
+  width?: number;
+  height?: number;
 }
 
-function VideoPlayer({ src, poster, alt }: { src: string; poster?: string; alt?: string }) {
+const VideoPlayer = memo(function VideoPlayer({
+  src,
+  poster,
+  alt,
+  width,
+  height,
+}: {
+  src: string;
+  poster?: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+}) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const isHls = /\.m3u8(\?|$)/i.test(src);
+  // Defer HLS import + media metadata loading until near the viewport so
+  // offscreen videos never download hls.js or manifests on initial paint.
+  const [activated, setActivated] = useState(
+    () => typeof IntersectionObserver === "undefined",
+  );
+
+  useEffect(() => {
+    if (activated) return;
+    const el = videoRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setActivated(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "350px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [activated]);
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !isHls) return;
+    if (!video || !isHls || !activated) return;
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = src;
       return;
@@ -98,30 +135,39 @@ function VideoPlayer({ src, poster, alt }: { src: string; poster?: string; alt?:
     let cancelled = false;
     import("hls.js").then(({ default: Hls }) => {
       if (cancelled || !Hls.isSupported()) return;
-      hls = new Hls();
+      hls = new Hls({ autoStartLoad: false });
       hls.loadSource(src);
       hls.attachMedia(video);
+      const startLoad = () => hls?.startLoad();
+      video.addEventListener("play", startLoad, { once: true });
     });
     return () => {
       cancelled = true;
       hls?.destroy();
     };
-  }, [src, isHls]);
+  }, [src, isHls, activated]);
+
+  const aspectStyle =
+    width && height ? { aspectRatio: `${width} / ${height}` } : undefined;
 
   return (
     <video
       ref={videoRef}
       className="post-media-video"
+      style={aspectStyle}
       controls
       playsInline
-      preload="metadata"
+      preload={activated ? "metadata" : "none"}
       poster={poster}
-      src={isHls ? undefined : src}
+      src={isHls || !activated ? undefined : src}
       aria-label={alt || undefined}
-      onClick={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!activated) setActivated(true);
+      }}
     />
   );
-}
+});
 
 interface PostData {
   id: number;
@@ -145,7 +191,7 @@ interface PostData {
     authorAvatar?: string;
     text: string;
     contentHtml?: string;
-    media?: Array<{ type: string; url: string; alt: string; thumbnailUrl?: string }>;
+    media?: MediaItem[];
     postedAt?: string;
   } | null;
   likeCount: number | null;
@@ -247,7 +293,15 @@ function formatCount(n: number | null): string {
   return String(n);
 }
 
-export function PostCard({ post }: { post: PostData }) {
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+}
+
+export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
   const author = post.author;
   const mediaItems: MediaItem[] = Array.isArray(post.media)
     ? post.media
@@ -255,7 +309,7 @@ export function PostCard({ post }: { post: PostData }) {
 
   const postUrl = getPostUrl(post);
   const router = useRouter();
-  // Present only inside the client-pipeline timeline; null on production pages.
+  const cardRef = useRef<HTMLElement>(null);
   const clientActions = useClientActions();
   const [modalState, setModalState] = useState<{
     images: Array<{ url: string; alt: string }>;
@@ -272,7 +326,18 @@ export function PostCard({ post }: { post: PostData }) {
   // Cross-platform mirror: a post whose body is *only* a link to a post on the
   // other platform is reconciled into a quote of that post (see mirrors.ts).
   const [mirrorQuote, setMirrorQuote] = useState<NonNullable<PostData["quotedPost"]> | null>(null);
-  const isMirror = !post.quotedPost && detectMirror(post as unknown as ClientPost) !== null;
+  const mirror = useMemo(
+    () =>
+      post.quotedPost
+        ? null
+        : detectMirror({
+            quotedPost: null,
+            platform: post.platform,
+            content: post.content,
+          } as ClientPost),
+    [post.quotedPost, post.platform, post.content],
+  );
+  const isMirror = mirror !== null;
 
   const openImageModal = useCallback(
     (images: Array<{ url: string; alt: string }>, index: number, e: React.MouseEvent) => {
@@ -410,18 +475,41 @@ export function PostCard({ post }: { post: PostData }) {
     );
   }
 
-  // Resolve a cross-platform mirror (bare link to the other platform) into a
-  // quote of the linked post. Cached by URL in mirrors.ts.
+  // Resolve a cross-platform mirror (bare link to the other platform) only once
+  // the card approaches the viewport, avoiding remote fetches for offscreen posts.
+  const mirrorUrl = mirror?.url ?? null;
   useEffect(() => {
-    if (post.quotedPost) return;
+    if (!mirrorUrl) return;
     let cancelled = false;
-    resolveMirrorQuote(post as unknown as ClientPost)
-      .then((q) => {
-        if (!cancelled && q) setMirrorQuote(q as NonNullable<PostData["quotedPost"]>);
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [post]);
+    const run = () => {
+      resolveMirrorQuote(post as unknown as ClientPost)
+        .then((q) => {
+          if (!cancelled && q) setMirrorQuote(q as NonNullable<PostData["quotedPost"]>);
+        })
+        .catch(() => {});
+    };
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      run();
+      return () => { cancelled = true; };
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          observer.disconnect();
+          run();
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(el);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+    // mirrorUrl captures everything detectMirror/resolveMirrorQuote depend on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mirrorUrl]);
 
   // Close repost menu when clicking outside
   useEffect(() => {
@@ -470,7 +558,7 @@ export function PostCard({ post }: { post: PostData }) {
     : null;
 
   return (
-    <article className="post-card post-card-clickable" onClick={handleCardClick}>
+    <article ref={cardRef} className="post-card post-card-clickable" onClick={handleCardClick}>
       {post.repostedBy && (
         <div className="post-reposted-by">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -479,22 +567,22 @@ export function PostCard({ post }: { post: PostData }) {
             <polyline points="7 23 3 19 7 15" />
             <path d="M21 13v2a4 4 0 0 1-4 4H3" />
           </svg>
-          <a
+          <Link
             href={`/identities/${encodeURIComponent(`${post.repostedBy.platform}:${post.repostedBy.handle}`)}`}
             className="post-reposted-by-link"
             onClick={(e) => e.stopPropagation()}
           >
             {post.repostedBy.displayName || post.repostedBy.handle}
-          </a>{" "}
+          </Link>{" "}
           reposted
         </div>
       )}
       <div className="post-author">
         {author?.avatarUrl && (
           avatarLink ? (
-            <a href={avatarLink} onClick={(e) => e.stopPropagation()}>
+            <Link href={avatarLink} onClick={(e) => e.stopPropagation()}>
               <Avatar identityId={author.id} src={author.avatarUrl} className="post-avatar" />
-            </a>
+            </Link>
           ) : (
             <Avatar identityId={author.id} src={author.avatarUrl} className="post-avatar" />
           )
@@ -502,9 +590,9 @@ export function PostCard({ post }: { post: PostData }) {
         <div className="post-author-info">
           <span className="post-author-name">
             {avatarLink ? (
-              <a href={avatarLink} className="post-person-link" onClick={(e) => e.stopPropagation()}>
+              <Link href={avatarLink} className="post-person-link" onClick={(e) => e.stopPropagation()}>
                 {post.person?.displayName || author?.displayName || author?.handle}
-              </a>
+              </Link>
             ) : (
               post.person?.displayName || author?.displayName || author?.handle
             )}
@@ -514,9 +602,9 @@ export function PostCard({ post }: { post: PostData }) {
               {post.platform === "bluesky" ? "B" : "M"}
             </span>
             {avatarLink ? (
-              <a href={avatarLink} className="post-handle-link" onClick={(e) => e.stopPropagation()}>
+              <Link href={avatarLink} className="post-handle-link" onClick={(e) => e.stopPropagation()}>
                 {author?.handle}
-              </a>
+              </Link>
             ) : (
               author?.handle
             )}
@@ -552,9 +640,9 @@ export function PostCard({ post }: { post: PostData }) {
           <div className="post-reply-to">
             In reply to{" "}
             {post.replyToAuthor.dbPostId > 0 ? (
-              <a href={`/posts/${post.replyToAuthor.dbPostId}`} className="post-reply-to-link">
+              <Link href={`/posts/${post.replyToAuthor.dbPostId}`} className="post-reply-to-link">
                 @{replyToHandle}
-              </a>
+              </Link>
             ) : post.replyToAuthor.postUrl ? (
               <a href={post.replyToAuthor.postUrl} target="_blank" rel="noopener noreferrer" className="post-reply-to-link">
                 @{replyToHandle}
@@ -608,16 +696,31 @@ export function PostCard({ post }: { post: PostData }) {
           <div className={`post-media ${mediaItems.length === 1 ? "single" : "grid"}`}>
             {mediaItems.map((m, i) => {
               if (m.type === "video" || m.type === "gifv") {
-                return <VideoPlayer key={i} src={m.url} poster={m.thumbnailUrl} alt={m.alt} />;
+                return (
+                  <VideoPlayer
+                    key={i}
+                    src={m.url}
+                    poster={m.thumbnailUrl}
+                    alt={m.alt}
+                    width={m.width}
+                    height={m.height}
+                  />
+                );
               }
               const imgIndex = imageItems.findIndex((it) => it.idx === i);
+              const singleAspect =
+                mediaItems.length === 1 && m.width && m.height
+                  ? { aspectRatio: `${m.width} / ${m.height}` }
+                  : undefined;
               return (
                 <img
                   key={i}
-                  src={m.url}
+                  src={m.thumbnailUrl || m.url}
                   alt={m.alt || ""}
                   className="post-media-img post-media-img-clickable"
+                  style={singleAspect}
                   loading="lazy"
+                  decoding="async"
                   onClick={(e) => openImageModal(imageList, imgIndex, e)}
                 />
               );
@@ -635,7 +738,13 @@ export function PostCard({ post }: { post: PostData }) {
             className="post-gif"
             onClick={(e) => e.stopPropagation()}
           >
-            <img src={post.linkCard.url} alt={post.linkCard.title || ""} className="post-gif-img" />
+            <img
+              src={post.linkCard.url}
+              alt={post.linkCard.title || ""}
+              className="post-gif-img"
+              loading="lazy"
+              decoding="async"
+            />
           </a>
         ) : (
         <a
@@ -646,14 +755,20 @@ export function PostCard({ post }: { post: PostData }) {
           onClick={(e) => e.stopPropagation()}
         >
           {post.linkCard.thumb && (
-            <img src={post.linkCard.thumb} alt="" className="post-link-card-thumb" />
+            <img
+              src={post.linkCard.thumb}
+              alt=""
+              className="post-link-card-thumb"
+              loading="lazy"
+              decoding="async"
+            />
           )}
           <div className="post-link-card-text">
             <span className="post-link-card-title">{post.linkCard.title}</span>
             {post.linkCard.description && (
               <span className="post-link-card-description">{post.linkCard.description}</span>
             )}
-            <span className="post-link-card-url">{new URL(post.linkCard.url).hostname}</span>
+            <span className="post-link-card-url">{safeHostname(post.linkCard.url)}</span>
           </div>
         </a>
         )
@@ -687,7 +802,15 @@ export function PostCard({ post }: { post: PostData }) {
           <div className="quoted-post quoted-post-clickable" onClick={handleQuotedPostClick}>
             <div className="quoted-post-author">
               {qp.authorAvatar && (
-                <img src={qp.authorAvatar} alt="" className="quoted-post-avatar" />
+                <img
+                  src={qp.authorAvatar}
+                  alt=""
+                  className="quoted-post-avatar"
+                  width={20}
+                  height={20}
+                  loading="lazy"
+                  decoding="async"
+                />
               )}
               <span className="quoted-post-name">
                 {qp.authorDisplayName || qpHandleDisplay}
@@ -714,16 +837,31 @@ export function PostCard({ post }: { post: PostData }) {
                 <div className={`post-media ${qpMedia.length === 1 ? "single" : "grid"}`}>
                   {qpMedia.map((m, i) => {
                     if (m.type === "video" || m.type === "gifv") {
-                      return <VideoPlayer key={i} src={m.url} poster={m.thumbnailUrl} alt={m.alt} />;
+                      return (
+                        <VideoPlayer
+                          key={i}
+                          src={m.url}
+                          poster={m.thumbnailUrl}
+                          alt={m.alt}
+                          width={m.width}
+                          height={m.height}
+                        />
+                      );
                     }
                     const imgIndex = imageItems.findIndex((it) => it.idx === i);
+                    const singleAspect =
+                      qpMedia.length === 1 && m.width && m.height
+                        ? { aspectRatio: `${m.width} / ${m.height}` }
+                        : undefined;
                     return (
                       <img
                         key={i}
-                        src={m.url}
+                        src={m.thumbnailUrl || m.url}
                         alt={m.alt || ""}
                         className="post-media-img post-media-img-clickable"
+                        style={singleAspect}
                         loading="lazy"
+                        decoding="async"
                         onClick={(e) => openImageModal(imageList, imgIndex, e)}
                       />
                     );
@@ -794,4 +932,4 @@ export function PostCard({ post }: { post: PostData }) {
       )}
     </article>
   );
-}
+});

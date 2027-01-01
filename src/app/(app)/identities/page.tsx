@@ -4,7 +4,8 @@ import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { SuggestionCard } from "@/components/SuggestionCard";
 import { PersonCard } from "@/components/PersonCard";
-import { AppLayout } from "@/components/AppHeader";
+import { ProgressiveFeed } from "@/components/ProgressiveFeed";
+import { getIdentityMap } from "@/lib/client/identities";
 
 interface Identity {
   id: number;
@@ -67,6 +68,11 @@ export default function IdentitiesPage() {
     }
   }, []);
 
+  const handleMutation = useCallback(() => {
+    void fetchData();
+    void getIdentityMap(true);
+  }, [fetchData]);
+
   useEffect(() => {
     fetchData();
   }, [fetchData]);
@@ -85,6 +91,8 @@ export default function IdentitiesPage() {
           `auto-confirmed ${data.autoConfirmed}, ${data.suggestionsCreated} pending`
       );
       fetchData();
+      // Refresh the client-side slim identity map after new matches land.
+      void getIdentityMap(true);
     } catch (err) {
       setResolveResult(
         err instanceof Error ? err.message : "Resolution failed"
@@ -95,7 +103,7 @@ export default function IdentitiesPage() {
   }
 
   return (
-    <AppLayout>
+    <>
       <button className="back-btn" onClick={() => router.back()}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M19 12H5" />
@@ -137,7 +145,7 @@ export default function IdentitiesPage() {
                 <SuggestionCard
                   key={s.id}
                   suggestion={s}
-                  onAction={fetchData}
+                  onAction={handleMutation}
                 />
               ))}
             </section>
@@ -149,7 +157,7 @@ export default function IdentitiesPage() {
                 Matched Persons ({persons.length})
               </h2>
               {persons.map((p) => (
-                <PersonCard key={p.id} person={p} onUpdate={fetchData} />
+                <PersonCard key={p.id} person={p} onUpdate={handleMutation} />
               ))}
             </section>
           )}
@@ -159,8 +167,12 @@ export default function IdentitiesPage() {
               <h2 className="section-title">
                 Unlinked Identities ({unlinked.length})
               </h2>
-              <div className="unlinked-list">
-                {unlinked.map((i) => (
+              <ProgressiveFeed
+                items={unlinked}
+                initialCount={40}
+                batchSize={60}
+                className="unlinked-list"
+                renderItem={(i) => (
                   <div key={i.id} className="unlinked-row">
                     <span className={`platform-badge ${i.platform}`}>
                       {i.platform === "bluesky" ? "B" : "M"}
@@ -170,12 +182,12 @@ export default function IdentitiesPage() {
                       {i.displayName || ""}
                     </span>
                   </div>
-                ))}
-              </div>
+                )}
+              />
             </section>
           )}
         </>
       )}
-    </AppLayout>
+    </>
   );
 }

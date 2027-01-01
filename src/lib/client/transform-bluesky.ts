@@ -40,19 +40,20 @@ function linkifyUrls(escaped: string): string {
   );
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 export function facetsToHtml(text: string, facets?: BlueskyFacet[]): string {
   if (!facets || facets.length === 0) return linkifyUrls(escapeHtml(text));
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const bytes = encoder.encode(text);
+  const bytes = textEncoder.encode(text);
   const sorted = [...facets].sort((a, b) => a.index.byteStart - b.index.byteStart);
   let html = "";
   let lastByte = 0;
   for (const facet of sorted) {
     const { byteStart, byteEnd } = facet.index;
     if (byteStart < lastByte || byteEnd > bytes.length) continue;
-    html += linkifyUrls(escapeHtml(decoder.decode(bytes.slice(lastByte, byteStart))));
-    const facetText = escapeHtml(decoder.decode(bytes.slice(byteStart, byteEnd)));
+    html += linkifyUrls(escapeHtml(textDecoder.decode(bytes.subarray(lastByte, byteStart))));
+    const facetText = escapeHtml(textDecoder.decode(bytes.subarray(byteStart, byteEnd)));
     const feature = facet.features[0];
     if (feature?.$type === "app.bsky.richtext.facet#link" && feature.uri && isSafeLinkUri(feature.uri)) {
       html += `<a href="${escapeAttr(feature.uri)}" target="_blank" rel="noopener noreferrer">${facetText}</a>`;
@@ -65,31 +66,54 @@ export function facetsToHtml(text: string, facets?: BlueskyFacet[]): string {
     }
     lastByte = byteEnd;
   }
-  html += linkifyUrls(escapeHtml(decoder.decode(bytes.slice(lastByte))));
+  html += linkifyUrls(escapeHtml(textDecoder.decode(bytes.subarray(lastByte))));
   return html;
 }
 
-interface BlueskyImageView { thumb: string; alt: string; fullsize: string; }
+interface BlueskyImageView {
+  thumb: string;
+  alt: string;
+  fullsize: string;
+  aspectRatio?: { width: number; height: number };
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function extractBlueskyMedia(embed: any): MediaItem[] {
   if (!embed) return [];
   const items: MediaItem[] = [];
-  if (Array.isArray(embed.images)) {
-    for (const img of embed.images as BlueskyImageView[]) {
-      items.push({ type: "image", url: img.fullsize || img.thumb, alt: img.alt || "" });
+  const pushImages = (imgs: BlueskyImageView[]) => {
+    for (const img of imgs) {
+      items.push({
+        type: "image",
+        url: img.fullsize || img.thumb,
+        thumbnailUrl: img.thumb || undefined,
+        alt: img.alt || "",
+        width: img.aspectRatio?.width,
+        height: img.aspectRatio?.height,
+      });
     }
-  }
-  if (Array.isArray(embed.media?.images)) {
-    for (const img of embed.media.images as BlueskyImageView[]) {
-      items.push({ type: "image", url: img.fullsize || img.thumb, alt: img.alt || "" });
-    }
-  }
+  };
+  if (Array.isArray(embed.images)) pushImages(embed.images as BlueskyImageView[]);
+  if (Array.isArray(embed.media?.images)) pushImages(embed.media.images as BlueskyImageView[]);
   if (embed.playlist) {
-    items.push({ type: "video", url: embed.playlist, alt: embed.alt || "", thumbnailUrl: embed.thumbnail || undefined });
+    items.push({
+      type: "video",
+      url: embed.playlist,
+      alt: embed.alt || "",
+      thumbnailUrl: embed.thumbnail || undefined,
+      width: embed.aspectRatio?.width,
+      height: embed.aspectRatio?.height,
+    });
   }
   if (embed.media?.playlist) {
-    items.push({ type: "video", url: embed.media.playlist, alt: embed.media.alt || "", thumbnailUrl: embed.media.thumbnail || undefined });
+    items.push({
+      type: "video",
+      url: embed.media.playlist,
+      alt: embed.media.alt || "",
+      thumbnailUrl: embed.media.thumbnail || undefined,
+      width: embed.media.aspectRatio?.width,
+      height: embed.media.aspectRatio?.height,
+    });
   }
   return items;
 }
@@ -162,6 +186,7 @@ export function mapBlueskyFeedItem(item: BlueskyFeedItem): ClientPost {
   const handle = post.author.handle;
   const repost =
     item.reason?.$type === "app.bsky.feed.defs#reasonRepost" && item.reason.by ? item.reason : null;
+  const media = extractBlueskyMedia(post.embed);
   return {
     id: 0,
     platform: "bluesky",
@@ -170,7 +195,7 @@ export function mapBlueskyFeedItem(item: BlueskyFeedItem): ClientPost {
     postUrl: rkey ? `https://bsky.app/profile/${handle}/post/${rkey}` : null,
     content: text,
     contentHtml: facetsToHtml(text, post.record?.facets),
-    media: extractBlueskyMedia(post.embed).length > 0 ? extractBlueskyMedia(post.embed) : null,
+    media: media.length > 0 ? media : null,
     replyToId: post.record?.reply?.parent?.uri || null,
     threadRootId: post.record?.reply?.root?.uri || null,
     threadRootCid: post.record?.reply?.root?.cid || null,

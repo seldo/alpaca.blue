@@ -1,10 +1,9 @@
 "use client";
 
 import { useState, useRef } from "react";
-import { RichText } from "@atproto/api";
 import { BlueskyClient } from "@/lib/client/bluesky";
+import { sharedMastodon } from "@/lib/client/clients";
 import {
-  getMastodonCredentials,
   mastodonUploadMedia,
   mastodonPostStatus,
   mastodonReplyContext,
@@ -12,6 +11,7 @@ import {
   type MastodonCredentials,
 } from "@/lib/client/mastodon";
 import { expandBareDomains } from "@/lib/expand-bare-domains";
+import { graphemeLength } from "@/lib/client/richtext";
 
 export interface ReplyTarget {
   id: number;
@@ -263,7 +263,7 @@ export function CreatePost({ onClose, onPosted, replyTo, quoteOf }: CreatePostPr
   }
 
   const blueskyLength = willSendBluesky
-    ? new RichText({ text: expandBareDomains(buildBlueskyText(text.trim(), images.length > 0).trim()) }).graphemeLength
+    ? graphemeLength(expandBareDomains(buildBlueskyText(text.trim(), images.length > 0).trim()))
     : 0;
   const mastodonLength = [...text.trim()].length;
   const [usedLength, maxLength] = willSendBluesky
@@ -287,10 +287,15 @@ export function CreatePost({ onClose, onPosted, replyTo, quoteOf }: CreatePostPr
   }
 
   async function submit() {
-    // Resolve the write clients once. Bluesky is always present (it's the
-    // login); Mastodon only if connected.
-    if (!bskyRef.current) bskyRef.current = await BlueskyClient.create();
-    if (!mastoRef.current) mastoRef.current = await getMastodonCredentials();
+    // Resolve both write clients in parallel (shared across the session).
+    if (!bskyRef.current || !mastoRef.current) {
+      const [bsky, masto] = await Promise.all([
+        bskyRef.current ? Promise.resolve(bskyRef.current) : BlueskyClient.create(),
+        mastoRef.current ? Promise.resolve(mastoRef.current) : sharedMastodon(),
+      ]);
+      bskyRef.current = bsky;
+      mastoRef.current = masto;
+    }
 
     const content = text.trim();
     const results: string[] = [];

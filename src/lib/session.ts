@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 
 export interface SessionData {
   userId?: number;
+  blueskyDid?: string;
 }
 
 export const sessionOptions: SessionOptions = {

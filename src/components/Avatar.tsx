@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { memo, useState, useCallback } from "react";
 
 interface AvatarProps {
   identityId?: number | null;
@@ -10,17 +10,20 @@ interface AvatarProps {
   style?: React.CSSProperties;
 }
 
-// Renders an identity avatar. If the underlying CDN URL 404s (Bluesky and
-// Mastodon both rotate avatar URLs), POST to /api/identities/{id}/refresh
-// to pull a fresh URL from the platform and swap it in. Only retries once
-// per src to avoid loops.
-export function Avatar({ identityId, src, alt = "", className, style }: AvatarProps) {
+// Renders an identity avatar with lazy loading and async decoding so offscreen
+// avatars never compete with above-the-fold content. If the CDN URL 404s, POST
+// once to /api/identities/{id}/refresh to pull a fresh URL.
+export const Avatar = memo(function Avatar({
+  identityId,
+  src,
+  alt = "",
+  className,
+  style,
+}: AvatarProps) {
   const [currentSrc, setCurrentSrc] = useState(src);
   const [retried, setRetried] = useState(false);
   const [prevSrc, setPrevSrc] = useState(src);
 
-  // Reset internal state when the parent passes a different src.
-  // See https://react.dev/reference/react/useState#storing-information-from-previous-renders
   if (src !== prevSrc) {
     setPrevSrc(src);
     setCurrentSrc(src);
@@ -42,5 +45,17 @@ export function Avatar({ identityId, src, alt = "", className, style }: AvatarPr
     }
   }, [identityId, retried, currentSrc]);
 
-  return <img src={currentSrc} alt={alt} className={className} style={style} onError={handleError} />;
-}
+  return (
+    <img
+      src={currentSrc}
+      alt={alt}
+      className={className}
+      style={style}
+      width={48}
+      height={48}
+      loading="lazy"
+      decoding="async"
+      onError={handleError}
+    />
+  );
+});

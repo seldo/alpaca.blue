@@ -1,19 +1,14 @@
 "use client";
 
-// Single identity view: header (handle/avatar/bio/banner) from
-// /api/graph/identities, live stats + follow state from the platform, and the
-// identity's posts fetched client-side with posts/replies/media/videos tabs and
-// cursor pagination. Follow/unfollow writes go directly to the platform.
-
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { PostCard } from "@/components/PostCard";
-import { AppLayout } from "@/components/AppHeader";
+import { ProgressiveFeed } from "@/components/ProgressiveFeed";
 import { Avatar } from "@/components/Avatar";
 import { PullToRefresh } from "@/components/PullToRefresh";
-import { BlueskyClient } from "@/lib/client/bluesky";
+import type { BlueskyClient } from "@/lib/client/bluesky";
 import {
-  getMastodonCredentials,
   fetchMastodonAuthorStatuses,
   fetchMastodonAccountById,
   fetchMastodonRelationship,
@@ -21,6 +16,7 @@ import {
   mastodonFollow,
   type MastodonCredentials,
 } from "@/lib/client/mastodon";
+import { sharedClients } from "@/lib/client/clients";
 import { getIdentityMap, enrichAuthor } from "@/lib/client/identities";
 import { mergeTimeline } from "@/lib/client/dedup";
 import { likePost, repostPost } from "@/lib/client/actions";
@@ -57,15 +53,6 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "videos", label: "Videos" },
 ];
 
-function findIdentity(data: { persons?: { identities?: Identity[] }[]; unlinked?: Identity[] }, id: number): Identity | null {
-  const all: Identity[] = [
-    ...(data.persons || []).flatMap((p) => p.identities || []),
-    ...(data.unlinked || []),
-  ];
-  return all.find((i) => i.id === id) ?? null;
-}
-
-// Tabs filter the author feed; some filtering is server-side, some client-side.
 function applyTabFilter(posts: ClientPost[], tab: Tab): ClientPost[] {
   if (tab === "replies") return posts.filter((p) => p.replyToId);
   if (tab === "videos") return posts.filter((p) => p.media?.some((m) => m.type === "video" || m.type === "gifv"));
@@ -75,9 +62,6 @@ function applyTabFilter(posts: ClientPost[], tab: Tab): ClientPost[] {
 export default function IdentityPage() {
   const params = useParams();
   const router = useRouter();
-  // useParams can hand back the segment still percent-encoded (e.g. the
-  // "<platform>:<handle>" actor key), so decode defensively. Numeric ids and
-  // already-decoded values pass through unchanged.
   const rawId = params.id as string;
   const identityId = (() => {
     try { return decodeURIComponent(rawId); } catch { return rawId; }
@@ -97,29 +81,21 @@ export default function IdentityPage() {
   const masto = useRef<MastodonCredentials | null>(null);
   const ready = useRef(false);
   const identityRef = useRef<Identity | null>(null);
-  const followUriRef = useRef<string | null>(null); // Bluesky follow record uri
-  const accPosts = useRef<ClientPost[]>([]); // accumulated for current tab
+  const followUriRef = useRef<string | null>(null);
+  const accPosts = useRef<ClientPost[]>([]);
   const cursor = useRef<string | null>(null);
-  // The tab, mirrored for callbacks that must not change identity when it
-  // does (a `tab` dep on load used to re-run the whole page load on every tab
-  // switch, racing switchTab's own fetch).
   const tabRef = useRef<Tab>("posts");
-  // Bumped on every reset; a fetch that finishes after a newer reset (quick
-  // tab switching, or a refresh mid-loadMore) drops its results.
   const generation = useRef(0);
   const inFlight = useRef<Promise<void> | null>(null);
 
   const ensureClients = useCallback(async () => {
     if (ready.current) return;
-    masto.current = await getMastodonCredentials();
-    bluesky.current = await BlueskyClient.create();
+    const c = await sharedClients();
+    bluesky.current = c.bluesky;
+    masto.current = c.mastodon;
     ready.current = true;
   }, []);
 
-  // Builds an Identity from a live profile lookup, for actors the user doesn't
-  // follow (no DB row). Sets stats + follow state as a side effect, mirroring
-  // loadProfile. Cross-references the identity map so a matched actor still
-  // links to its person.
   const resolveActor = useCallback(async (platform: string, actor: string): Promise<Identity | null> => {
     const map = await getIdentityMap();
     if (platform === "bluesky" && bluesky.current) {
@@ -169,7 +145,6 @@ export default function IdentityPage() {
     return null;
   }, []);
 
-  // Live profile → stats, banner, follow state.
   const loadProfile = useCallback(async (ident: Identity) => {
     if (ident.platform === "bluesky" && bluesky.current && ident.did) {
       const p = await bluesky.current.getProfile(ident.did);
@@ -197,17 +172,17 @@ export default function IdentityPage() {
     }
   }, []);
 
-  // Fetches a page of the current tab and re-renders. reset clears accumulators.
   const fetchTabPage = useCallback(async (ident: Identity, t: Tab, reset: boolean) => {
     if (reset) {
       generation.current++;
       accPosts.current = [];
       cursor.current = null;
     } else if (cursor.current === null) {
-      return; // exhausted
+      return;
     }
     const gen = generation.current;
 
+    const mapPromise = getIdentityMap();
     let page: { posts: ClientPost[]; cursor: string | null } = { posts: [], cursor: null };
     if (ident.platform === "bluesky" && bluesky.current) {
       const filter =
@@ -225,10 +200,10 @@ export default function IdentityPage() {
       });
     }
 
-    if (gen !== generation.current) return; // superseded
+    if (gen !== generation.current) return;
     cursor.current = page.cursor;
     accPosts.current.push(...applyTabFilter(page.posts, t));
-    const map = await getIdentityMap();
+    const map = await mapPromise;
     if (gen !== generation.current) return;
     const all = [...accPosts.current];
     for (const p of all) enrichAuthor(p, map);
@@ -239,19 +214,22 @@ export default function IdentityPage() {
 
   const doLoad = useCallback(async () => {
     try {
-      await ensureClients();
-      // identityId is either a numeric DB id (followed/matched identity) or a
-      // "<platform>:<handle>" actor key (anyone — fetched live).
       let ident: Identity | null;
       let profileLoad: Promise<unknown>;
       if (/^\d+$/.test(identityId)) {
-        const identRes = await fetch("/api/graph/identities");
-        ident = findIdentity(await identRes.json(), parseInt(identityId));
+        // Fetch clients + targeted single identity in parallel.
+        const [, identRes] = await Promise.all([
+          ensureClients(),
+          fetch(`/api/graph/identities?identityId=${encodeURIComponent(identityId)}`),
+        ]);
+        const data = identRes.ok ? await identRes.json() : { identity: null };
+        ident = data.identity ?? null;
         profileLoad = ident ? loadProfile(ident) : Promise.resolve();
       } else {
+        await ensureClients();
         const sep = identityId.indexOf(":");
         ident = await resolveActor(identityId.slice(0, sep), identityId.slice(sep + 1));
-        profileLoad = Promise.resolve(); // resolveActor already set stats/follow
+        profileLoad = Promise.resolve();
       }
       setIdentity(ident);
       identityRef.current = ident;
@@ -264,8 +242,6 @@ export default function IdentityPage() {
     }
   }, [identityId, ensureClients, loadProfile, resolveActor, fetchTabPage]);
 
-  // Single-flight: a call while a load is running joins it instead of
-  // resolving instantly, so pull-to-refresh keeps spinning until it lands.
   const load = useCallback((): Promise<void> => {
     inFlight.current ??= doLoad().finally(() => { inFlight.current = null; });
     return inFlight.current;
@@ -281,7 +257,7 @@ export default function IdentityPage() {
     await fetchTabPage(identityRef.current, t, true);
   }
 
-  async function loadMore() {
+  const loadMore = useCallback(async () => {
     if (loadingMore || !hasMore || !identityRef.current) return;
     setLoadingMore(true);
     try {
@@ -289,14 +265,14 @@ export default function IdentityPage() {
     } finally {
       setLoadingMore(false);
     }
-  }
+  }, [loadingMore, hasMore, fetchTabPage, tab]);
 
   async function toggleFollow() {
     const ident = identityRef.current;
     if (!ident || followBusy) return;
     const next = !isFollowing;
     setFollowBusy(true);
-    setIsFollowing(next); // optimistic
+    setIsFollowing(next);
     try {
       if (ident.platform === "bluesky" && bluesky.current && ident.did) {
         if (next) {
@@ -310,20 +286,35 @@ export default function IdentityPage() {
       }
     } catch (err) {
       console.error("Follow toggle failed:", err);
-      setIsFollowing(!next); // rollback
+      setIsFollowing(!next);
       alert(err instanceof Error ? err.message : "Follow failed");
     } finally {
       setFollowBusy(false);
     }
   }
 
-  const actions: ClientActions = {
-    like: (post) => likePost(post, { bluesky: bluesky.current, mastodon: masto.current }),
-    repost: (post) => repostPost(post, { bluesky: bluesky.current, mastodon: masto.current }),
-  };
+  const actions = useMemo<ClientActions>(() => {
+    const getClients = async () => {
+      if (bluesky.current || masto.current) {
+        return { bluesky: bluesky.current, mastodon: masto.current };
+      }
+      return sharedClients();
+    };
+    return {
+      like: async (post) => likePost(post, await getClients()),
+      repost: async (post) => repostPost(post, await getClients()),
+    };
+  }, []);
+
+  const renderPost = useCallback(
+    (post: ClientPost) => (
+      <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
+    ),
+    [],
+  );
 
   return (
-    <AppLayout>
+    <>
       <PullToRefresh onRefresh={load} />
       <button className="back-btn" onClick={() => router.back()}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -383,7 +374,7 @@ export default function IdentityPage() {
               )}
 
               {identity.personId && (
-                <a href={`/persons/${identity.personId}`} className="post-person-link">View person</a>
+                <Link href={`/persons/${identity.personId}`} className="post-person-link">View person</Link>
               )}
             </div>
           </section>
@@ -402,23 +393,26 @@ export default function IdentityPage() {
 
           <section className="section">
             {posts.length === 0 && <p className="text-muted">No posts found.</p>}
-            <ClientActionsContext.Provider value={actions}>
-              <div className="timeline-feed">
-                {posts.map((post) => (
-                  <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
-                ))}
-                {hasMore && (
-                  <div className="load-more">
-                    <button onClick={loadMore} disabled={loadingMore} className="btn btn-outline load-more-btn">
-                      {loadingMore ? "Loading..." : "Load more"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </ClientActionsContext.Provider>
+            {posts.length > 0 && (
+              <ClientActionsContext.Provider value={actions}>
+                <ProgressiveFeed
+                  items={posts}
+                  renderItem={renderPost}
+                  footer={
+                    hasMore ? (
+                      <div className="load-more">
+                        <button onClick={loadMore} disabled={loadingMore} className="btn btn-outline load-more-btn">
+                          {loadingMore ? "Loading..." : "Load more"}
+                        </button>
+                      </div>
+                    ) : null
+                  }
+                />
+              </ClientActionsContext.Provider>
+            )}
           </section>
         </>
       )}
-    </AppLayout>
+    </>
   );
 }

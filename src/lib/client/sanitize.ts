@@ -37,6 +37,12 @@ function escapeText(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
+// Bounded LRU cache of sanitized HTML strings so DOMPurify (which spins up an
+// HTML parser) runs at most once per unique post/bio across re-renders and
+// tab switches.
+const CACHE_LIMIT = 800;
+const sanitizeCache = new Map<string, string>();
+
 export function sanitizeHtml(html: string | null | undefined): string {
   if (!html) return "";
   // DOMPurify needs a real DOM. Without one (server render) it returns input
@@ -44,10 +50,19 @@ export function sanitizeHtml(html: string | null | undefined): string {
   if (typeof window === "undefined" || !DOMPurify.isSupported) {
     return escapeText(html.replace(/<[^>]*>/g, " "));
   }
+  const hit = sanitizeCache.get(html);
+  if (hit !== undefined) return hit;
+
   ensureHooks();
-  return DOMPurify.sanitize(html, {
+  const clean = DOMPurify.sanitize(html, {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
     ALLOW_DATA_ATTR: false,
   });
+  if (sanitizeCache.size >= CACHE_LIMIT) {
+    const oldest = sanitizeCache.keys().next().value;
+    if (oldest !== undefined) sanitizeCache.delete(oldest);
+  }
+  sanitizeCache.set(html, clean);
+  return clean;
 }

@@ -65,6 +65,8 @@ export function PersonCard({
                 src={identity.avatarUrl}
                 alt=""
                 className="person-identity-avatar"
+                loading="lazy"
+                decoding="async"
               />
             )}
             <span className={`platform-badge ${identity.platform}`}>

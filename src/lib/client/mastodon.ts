@@ -41,6 +41,60 @@ export async function fetchMastodonHomeTimeline(
   return attachDedupeHashes(mapped);
 }
 
+// Fetches mentions AND favourite/reblog/follow reactions in a single
+// /api/v1/notifications request, eliminating a duplicate round-trip on Mentions.
+export async function fetchMastodonMentionsAndReactions(
+  creds: MastodonCredentials,
+  { limit = 60 }: { limit?: number } = {},
+): Promise<{ mentions: ClientPost[]; reactions: RawReaction[] }> {
+  const instanceHost = new URL(creds.instanceUrl).hostname;
+  const res = await fetch(
+    `${creds.instanceUrl}/api/v1/notifications?types[]=mention&types[]=favourite&types[]=reblog&types[]=follow&limit=${limit}`,
+    { headers: { Authorization: `Bearer ${creds.accessToken}` } },
+  );
+  if (!res.ok) throw new Error(`Mastodon notifications fetch failed: ${res.status}`);
+  const notifications: Array<{
+    type: string;
+    created_at: string;
+    account: { acct: string; display_name: string; username: string; avatar: string };
+    status?: MastodonStatus | null;
+  }> = await res.json();
+
+  const mentionStatuses: ClientPost[] = [];
+  const reactions: RawReaction[] = [];
+
+  for (const n of notifications) {
+    if (n.type === "mention") {
+      if (!n.status) continue;
+      const cp = mapMastodonStatus(n.status, instanceHost);
+      cp.replyToMe = !!cp.replyToId;
+      mentionStatuses.push(cp);
+    } else if (n.type === "favourite" || n.type === "reblog" || n.type === "follow") {
+      const handle = n.account.acct.includes("@")
+        ? `@${n.account.acct}`
+        : `@${n.account.acct}@${instanceHost}`;
+      const reactionType = n.type === "favourite" ? "like" : n.type === "reblog" ? "repost" : "follow";
+      reactions.push({
+        platform: "mastodon",
+        reactionType,
+        subjectId: n.status?.id ?? null,
+        subjectExcerpt: n.status ? stripHtmlTags(n.status.content) : null,
+        subjectUrl: n.status?.url ?? null,
+        reactor: {
+          handle,
+          displayName: n.account.display_name || n.account.username,
+          avatarUrl: n.account.avatar,
+          platformIdentityId: null,
+          personId: null,
+        },
+        reactedAt: n.created_at,
+      });
+    }
+  }
+
+  return { mentions: attachDedupeHashes(mentionStatuses), reactions };
+}
+
 // Fetches @-mentions (notifications, type=mention) as mention ClientPosts.
 export async function fetchMastodonMentions(
   creds: MastodonCredentials,

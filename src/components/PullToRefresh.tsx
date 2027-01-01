@@ -112,11 +112,22 @@ export function PullToRefresh({
     const settle = () => draw(spinningRef.current ? REST + BUBBLE : 0, true);
 
     // ── touch ─────────────────────────────────────────────────
+    // Attach the non-passive touchmove listener ONLY while a gesture started
+    // at scrollY <= 1. Keeping a permanent non-passive touchmove on window
+    // forces mobile browsers to block compositor-threaded scrolling on the JS
+    // main thread for every scroll frame across the entire app.
     let phase: Phase = "idle";
     let startX = 0;
     let startY = 0;
     let pull = 0;
     let frame = 0;
+    let moveAttached = false;
+
+    const detachTouchMove = () => {
+      if (!moveAttached) return;
+      moveAttached = false;
+      window.removeEventListener("touchmove", onTouchMove);
+    };
 
     const schedule = () => {
       if (frame) return;
@@ -127,6 +138,7 @@ export function PullToRefresh({
     };
 
     const endGesture = (commit: boolean) => {
+      detachTouchMove();
       const wasPulling = phase === "pulling";
       const armed = pull >= THRESHOLD;
       phase = "idle";
@@ -134,12 +146,44 @@ export function PullToRefresh({
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
       if (!wasPulling) return;
       if (commit && armed) {
-        // Leave the bubble where the finger let go; the spinning effect animates
-        // it to REST once `triggered` flips.
         trigger();
       } else {
         settle();
       }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (phase === "idle" || phase === "rejected") {
+        detachTouchMove();
+        return;
+      }
+      if (e.touches.length !== 1) { endGesture(false); phase = "rejected"; return; }
+      const dy = e.touches[0].clientY - startY;
+      const dx = Math.abs(e.touches[0].clientX - startX);
+
+      if (phase === "pending") {
+        if (dy < SLOP && dx < SLOP) {
+          if (dy > 0 && dy >= dx && e.cancelable) e.preventDefault();
+          return;
+        }
+        if (dy > dx && dy > 0) {
+          phase = "pulling";
+        } else {
+          detachTouchMove();
+          phase = "rejected";
+          return;
+        }
+      }
+
+      // phase === "pulling"
+      if (dy < -SLOP) {
+        endGesture(false);
+        phase = "rejected";
+        return;
+      }
+      if (e.cancelable) e.preventDefault();
+      pull = Math.min(Math.max(0, dy - SLOP) * TOUCH_RESIST, MAX_PULL);
+      schedule();
     };
 
     const onTouchStart = (e: TouchEvent) => {
@@ -150,39 +194,10 @@ export function PullToRefresh({
       startX = e.touches[0].clientX;
       startY = e.touches[0].clientY;
       phase = "pending";
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (phase === "idle" || phase === "rejected") return;
-      if (e.touches.length !== 1) { endGesture(false); phase = "rejected"; return; }
-      const dy = e.touches[0].clientY - startY;
-      const dx = Math.abs(e.touches[0].clientX - startX);
-
-      if (phase === "pending") {
-        if (dy < SLOP && dx < SLOP) {
-          // Still deciding. Swallow small downward moves so the browser doesn't
-          // start a native overscroll that would make later moves uncancelable.
-          if (dy > 0 && dy >= dx && e.cancelable) e.preventDefault();
-          return;
-        }
-        if (dy > dx && dy > 0) {
-          phase = "pulling";
-        } else {
-          phase = "rejected";
-          return;
-        }
+      if (!moveAttached) {
+        moveAttached = true;
+        window.addEventListener("touchmove", onTouchMove, { passive: false });
       }
-
-      // phase === "pulling"
-      if (dy < -SLOP) {
-        // Dragged back up past the start: hand the gesture back to scrolling.
-        endGesture(false);
-        phase = "rejected";
-        return;
-      }
-      if (e.cancelable) e.preventDefault();
-      pull = Math.min(Math.max(0, dy - SLOP) * TOUCH_RESIST, MAX_PULL);
-      schedule();
     };
 
     const onTouchEnd = () => endGesture(true);
@@ -230,14 +245,13 @@ export function PullToRefresh({
     };
 
     window.addEventListener("touchstart", onTouchStart, { passive: true });
-    window.addEventListener("touchmove", onTouchMove, { passive: false });
     window.addEventListener("touchend", onTouchEnd, { passive: true });
     window.addEventListener("touchcancel", onTouchCancel, { passive: true });
     window.addEventListener("wheel", onWheel, { passive: true });
 
     return () => {
+      detachTouchMove();
       window.removeEventListener("touchstart", onTouchStart);
-      window.removeEventListener("touchmove", onTouchMove);
       window.removeEventListener("touchend", onTouchEnd);
       window.removeEventListener("touchcancel", onTouchCancel);
       window.removeEventListener("wheel", onWheel);

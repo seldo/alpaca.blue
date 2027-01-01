@@ -1,20 +1,18 @@
-// IndexedDB-backed post store — the client analogue of the server `posts` table
-// + Redis timeline cache. Holds the merged/raw posts so feeds paint instantly on
-// cold load and survive reloads. Raw IndexedDB (no dependency); a thin promise
-// wrapper is enough for our access pattern.
+// IndexedDB-backed post store — holds per-feed posts so cold loads paint
+// immediately and survive reloads. Raw IndexedDB (no dependency).
 //
 // Each feed (timeline / mentions / profile) gets its own object store so the
-// same post appearing in two feeds can't clobber the other's view. This avoids
-// the OR-merge the server does on its isTimeline/isMention flags.
+// same post appearing in two feeds can't clobber the other's view.
 
 import type { ClientPost } from "./types";
 import { storeKey, feedTime } from "./types";
 
-// One database per user. The cache used to be a single global "alpaca" DB,
-// so a second account on the same browser saw (and kept seeing, mixed into
-// its own feeds) the previous account's timeline and mentions.
+// One database per user so a second account on the same browser never sees
+// the previous account's cached feeds.
 const LEGACY_DB_NAME = "alpaca";
+const USER_HINT_KEY = "alpaca:last-user-id";
 const DB_VERSION = 2;
+const MAX_STORED_PER_FEED = 500;
 
 export type Feed = "timeline" | "mentions" | "profile";
 
@@ -34,18 +32,68 @@ interface PostRecord {
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let openedUserId: number | null = null;
 let legacyDropped = false;
 
-// The signed-in user's id. Not cached across failures, so a transient error
-// doesn't leave the session without a store.
 let userIdPromise: Promise<number> | null = null;
 let knownUserId: number | null = null; // survives logout, for clearLocalPosts
+
+function readUserIdHint(): number | null {
+  try {
+    const raw = localStorage.getItem(USER_HINT_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeUserIdHint(userId: number): void {
+  try {
+    localStorage.setItem(USER_HINT_KEY, String(userId));
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearUserIdHint(): void {
+  try {
+    localStorage.removeItem(USER_HINT_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+// Seeds the authenticated userId from SSR/bootstrap so IndexedDB opens without
+// waiting on /api/auth/me. If a different account was hinted in localStorage,
+// closes the old DB handle immediately so the right user's DB is opened next.
+export function seedStoreUserId(userId: number): void {
+  if (!Number.isInteger(userId) || userId <= 0) return;
+  if (openedUserId !== null && openedUserId !== userId && dbPromise) {
+    const old = dbPromise;
+    dbPromise = null;
+    openedUserId = null;
+    old.then((db) => db.close()).catch(() => {});
+  }
+  knownUserId = userId;
+  userIdPromise = Promise.resolve(userId);
+  writeUserIdHint(userId);
+}
+
 function currentUserId(): Promise<number> {
+  if (knownUserId !== null) return Promise.resolve(knownUserId);
+  const hinted = readUserIdHint();
+  if (hinted !== null) {
+    knownUserId = hinted;
+    return Promise.resolve(hinted);
+  }
   userIdPromise ??= fetch("/api/auth/me")
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`auth/me ${r.status}`))))
     .then((me: { id?: number }) => {
       if (typeof me.id !== "number") throw new Error("auth/me returned no id");
       knownUserId = me.id;
+      writeUserIdHint(me.id);
       return me.id;
     })
     .catch((err) => {
@@ -80,15 +128,16 @@ function openDB(): Promise<IDBDatabase> {
         };
         req.onsuccess = () => {
           const db = req.result;
+          openedUserId = userId;
           // Let another tab's clearLocalPosts() delete the DB instead of
           // being blocked by this open connection.
-          db.onversionchange = () => { db.close(); dbPromise = null; };
+          db.onversionchange = () => { db.close(); dbPromise = null; openedUserId = null; };
           resolve(db);
         };
         req.onerror = () => reject(req.error);
       }),
   );
-  dbPromise.catch(() => { dbPromise = null; });
+  dbPromise.catch(() => { dbPromise = null; openedUserId = null; });
   return dbPromise;
 }
 
@@ -97,16 +146,18 @@ function openDB(): Promise<IDBDatabase> {
 export async function clearLocalPosts(): Promise<void> {
   const open = dbPromise;
   dbPromise = null;
+  openedUserId = null;
   try {
     const db = await open;
     db?.close();
   } catch { /* ignore */ }
-  let userId = knownUserId;
+  let userId = knownUserId ?? readUserIdHint();
   if (userId === null) {
     try { userId = await currentUserId(); } catch { /* logged out already */ }
   }
   userIdPromise = null;
   knownUserId = null;
+  clearUserIdHint();
   const names = [LEGACY_DB_NAME, ...(userId !== null ? [dbNameFor(userId)] : [])];
   await Promise.all(
     names.map(
@@ -135,16 +186,39 @@ function keepNewestPosition(incoming: ClientPost, other: ClientPost): ClientPost
   };
 }
 
-// Upserts posts by their stable `${platform}:${platformPostId}` key. The
-// incoming copy wins for content/counts/viewer state, but the feed position
-// is the newest one seen: the original and a repost of it share a key, and
-// whichever arrives last must not drop a newer repost (or its "reposted by")
-// back to the original's older position.
+// Trims a feed store to MAX_STORED_PER_FEED newest entries so IndexedDB doesn't
+// grow unboundedly over months of use. Runs in the background (best-effort).
+async function pruneFeed(db: IDBDatabase, feed: Feed): Promise<void> {
+  const storeName = STORE[feed];
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(storeName, "readwrite");
+      const os = tx.objectStore(storeName);
+      const countReq = os.count();
+      countReq.onsuccess = () => {
+        const excess = countReq.result - MAX_STORED_PER_FEED;
+        if (excess <= 0) return;
+        let deleted = 0;
+        // Ascending cursor on postedAt visits oldest entries first.
+        const cursorReq = os.index("postedAt").openKeyCursor(undefined, "next");
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor || deleted >= excess) return;
+          os.delete(cursor.primaryKey);
+          deleted++;
+          cursor.continue();
+        };
+      };
+      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+// Upserts posts by their stable `${platform}:${platformPostId}` key.
 export async function putPosts(posts: ClientPost[], feed: Feed = "timeline"): Promise<void> {
   if (posts.length === 0) return;
-  // Collapse duplicates within this batch first. (All the gets below are
-  // queued before any put runs, so a later duplicate wouldn't see an earlier
-  // one's put.)
   const byKey = new Map<string, ClientPost>();
   for (const post of posts) {
     const key = storeKey(post.platform, post.platformPostId);
@@ -167,11 +241,12 @@ export async function putPosts(posts: ClientPost[], feed: Feed = "timeline"): Pr
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
   });
+  // Fire-and-forget pruning so we don't add latency to the render path.
+  void pruneFeed(db, feed);
 }
 
 // Merges `partial` into a stored post (e.g. viewerLiked / likeCount after a
-// reaction) so the optimistic UI survives a reload. No-op if the post isn't in
-// the given feed's store.
+// reaction) so the optimistic UI survives a reload.
 export async function patchPost(
   key: string,
   partial: Partial<ClientPost>,
@@ -189,6 +264,31 @@ export async function patchPost(
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
   });
+}
+
+// Looks up a single cached post across feed stores (used by /posts/[id] to
+// paint the focal post immediately while the thread loads from the platform).
+export async function getPostByKey(key: string): Promise<ClientPost | null> {
+  try {
+    const db = await openDB();
+    const storeNames = Object.values(STORE);
+    return await new Promise<ClientPost | null>((resolve) => {
+      const tx = db.transaction(storeNames, "readonly");
+      let found: ClientPost | null = null;
+      for (const name of storeNames) {
+        const req = tx.objectStore(name).get(key);
+        req.onsuccess = () => {
+          if (!found && req.result) {
+            found = (req.result as PostRecord).post;
+          }
+        };
+      }
+      tx.oncomplete = () => resolve(found);
+      tx.onerror = tx.onabort = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
 }
 
 // Returns the most recent `limit` posts in a feed, newest first. Optional

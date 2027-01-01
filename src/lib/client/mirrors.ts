@@ -78,24 +78,35 @@ async function resolveMastodon(url: string): Promise<QuotedPost | null> {
   return toQuoted(mapMastodonStatus(status, new URL(creds.instanceUrl).hostname));
 }
 
-// Session cache: url → resolved quote (or null when unresolvable).
+// Session cache: url → resolved quote (or null when unresolvable), plus an
+// in-flight map so duplicate/concurrent PostCard mounts share one network call.
 const cache = new Map<string, QuotedPost | null>();
+const inFlight = new Map<string, Promise<QuotedPost | null>>();
 
 // Resolves the quoted post for a detected mirror, or null. Cached by target URL.
-export async function resolveMirrorQuote(post: ClientPost): Promise<QuotedPost | null> {
+export function resolveMirrorQuote(post: ClientPost): Promise<QuotedPost | null> {
   const m = detectMirror(post);
-  if (!m) return null;
-  if (cache.has(m.url)) return cache.get(m.url) ?? null;
-  let quote: QuotedPost | null = null;
-  try {
-    quote = m.targetPlatform === "bluesky" ? await resolveBluesky(m.url) : await resolveMastodon(m.url);
-  } catch (err) {
-    console.error("[mirror] resolve failed:", err);
-  }
-  cache.set(m.url, quote);
-  return quote;
+  if (!m) return Promise.resolve(null);
+  if (cache.has(m.url)) return Promise.resolve(cache.get(m.url) ?? null);
+  const existing = inFlight.get(m.url);
+  if (existing) return existing;
+
+  const p = (async () => {
+    let quote: QuotedPost | null = null;
+    try {
+      quote = m.targetPlatform === "bluesky" ? await resolveBluesky(m.url) : await resolveMastodon(m.url);
+    } catch (err) {
+      console.error("[mirror] resolve failed:", err);
+    }
+    cache.set(m.url, quote);
+    inFlight.delete(m.url);
+    return quote;
+  })();
+  inFlight.set(m.url, p);
+  return p;
 }
 
 export function resetMirrorCache(): void {
   cache.clear();
+  inFlight.clear();
 }

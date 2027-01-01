@@ -1,17 +1,13 @@
 "use client";
 
-// Home timeline, powered entirely by the client pipeline: Bluesky (direct PDS
-// via brokered DPoP) + Mastodon, fetched, deduped, and merged in the browser,
-// with Mastodon WSS streaming + Bluesky polling for realtime. No /api/timeline,
-// no server fetch, no worker.
-
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { PullToRefresh } from "@/components/PullToRefresh";
+import { ProgressiveFeed } from "@/components/ProgressiveFeed";
 import { useClientTimeline } from "@/lib/client/useClientTimeline";
 import { ClientActionsContext } from "@/lib/client/ClientActionsContext";
 import { PostCard } from "@/components/PostCard";
-import { AppLayout } from "@/components/AppHeader";
+import type { ClientPost } from "@/lib/client/types";
 
 export default function TimelinePage() {
   const router = useRouter();
@@ -29,14 +25,20 @@ export default function TimelinePage() {
     };
   }, [refresh]);
 
-  // No posts and nothing connected → send the user to onboarding (matches the
-  // previous server-backed behaviour).
+  // No posts and nothing connected → send the user to onboarding.
   useEffect(() => {
-    if (!loading && posts.length === 0) router.replace("/settings");
-  }, [loading, posts.length, router]);
+    if (!loading && !fetching && posts.length === 0) router.replace("/settings");
+  }, [loading, fetching, posts.length, router]);
+
+  const renderPost = useCallback(
+    (post: ClientPost) => (
+      <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
+    ),
+    [],
+  );
 
   return (
-    <AppLayout>
+    <>
       <PullToRefresh onRefresh={refresh} refreshing={fetching} />
       <button
         className="create-post-trigger"
@@ -63,13 +65,9 @@ export default function TimelinePage() {
 
       {!loading && (
         <ClientActionsContext.Provider value={actions}>
-          <div className="timeline-feed">
-            {posts.map((post) => (
-              <PostCard key={`${post.platform}-${post.platformPostId}`} post={post} />
-            ))}
-          </div>
+          <ProgressiveFeed items={posts} renderItem={renderPost} />
         </ClientActionsContext.Provider>
       )}
-    </AppLayout>
+    </>
   );
 }

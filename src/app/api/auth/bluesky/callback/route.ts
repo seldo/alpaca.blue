@@ -62,14 +62,16 @@ export async function GET(request: NextRequest) {
         set: { did: session.did, updatedAt: new Date() },
       });
 
-    // Set iron-session cookie
+    // Set iron-session cookie (include blueskyDid so hot-path credential
+    // lookups don't need a DB round-trip just to map userId → did).
     const ironSession = await getSession();
     ironSession.userId = user.id;
+    ironSession.blueskyDid = session.did;
     await ironSession.save();
 
-    // Redirect to home
+    // Redirect directly to /timeline (avoids an extra / → /timeline redirect hop).
     const appUrl = (process.env.APP_URL || "https://alpaca.blue").replace(/\/$/, "");
-    return NextResponse.redirect(`${appUrl}/`);
+    return NextResponse.redirect(`${appUrl}/timeline`);
   } catch (err) {
     const message = err instanceof Error ? err.message : "OAuth callback failed";
     console.error("[auth/bluesky/callback]", err);
