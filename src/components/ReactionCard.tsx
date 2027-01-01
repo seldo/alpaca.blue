@@ -1,8 +1,7 @@
 "use client";
 
 import { memo } from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { Link, useRouter } from "@/lib/client/router";
 import type { ReactionGroup, Reactor } from "@/lib/reactions";
 
 function reactorProfileUrl(reactor: Reactor, platform: ReactionGroup["platform"]): string {
@@ -154,7 +153,7 @@ export const ReactionCard = memo(function ReactionCard({ group }: { group: React
   if (group.subjectUrl) {
     const subjectUrl = group.subjectUrl;
     const isInternal = subjectUrl.startsWith("/");
-    function handleClick(e: React.MouseEvent) {
+    function handleClick(e: React.MouseEvent<HTMLElement>) {
       const target = e.target as HTMLElement;
       // Let nested links and images handle their own clicks.
       if (target.closest("a") || target.tagName === "IMG") return;

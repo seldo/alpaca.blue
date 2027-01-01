@@ -26,7 +26,7 @@ function looksLikeDomain(host: string): boolean {
 export function expandBareDomains(text: string): string {
   if (!text) return text;
   return text.replace(
-    /(^|[\s(\[<])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+(?:\/[^\s)\]>"']*)?)/gi,
+    /(^|[\s([<])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+(?:\/[^\s)\]>"']*)?)/gi,
     (match, before: string, candidate: string) => {
       const trailingMatch = candidate.match(TRAILING_PUNCT);
       const trailing = trailingMatch ? trailingMatch[0] : "";

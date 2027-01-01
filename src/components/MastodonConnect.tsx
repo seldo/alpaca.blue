@@ -47,7 +47,7 @@ export function MastodonConnect() {
           type="text"
           placeholder="Instance or handle (e.g. mastodon.social or @you@mastodon.social)"
           value={instanceUrl}
-          onChange={(e) => setInstanceUrl(e.target.value)}
+          onChange={(e) => setInstanceUrl(e.currentTarget.value)}
           className="input focus-mastodon"
           required
         />

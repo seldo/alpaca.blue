@@ -13,11 +13,11 @@
 # testing
 /coverage
 
-# next.js
+# build output
+/dist/
+/.netlify/
 /.next/
 /out/
-
-# production
 /build
 
 # misc

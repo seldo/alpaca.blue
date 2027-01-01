@@ -1,8 +1,7 @@
 "use client";
 
 import { memo, useState, useCallback, useEffect, useMemo, useRef } from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { Link, useRouter } from "@/lib/client/router";
 import { Avatar } from "@/components/Avatar";
 import { useClientActions } from "@/lib/client/ClientActionsContext";
 import type { ClientPost } from "@/lib/client/types";
@@ -340,7 +339,7 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
   const isMirror = mirror !== null;
 
   const openImageModal = useCallback(
-    (images: Array<{ url: string; alt: string }>, index: number, e: React.MouseEvent) => {
+    (images: Array<{ url: string; alt: string }>, index: number, e: React.MouseEvent<HTMLElement>) => {
       e.preventDefault();
       e.stopPropagation();
       setModalState({ images, index });
@@ -348,7 +347,7 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
     []
   );
 
-  function handleFavorite(e: React.MouseEvent) {
+  function handleFavorite(e: React.MouseEvent<HTMLElement>) {
     e.stopPropagation();
     if (favoriting || !clientActions) return;
     if (post.platform === "bluesky" && favorited) return; // no un-like (no stored like URI)
@@ -373,7 +372,7 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
       .finally(() => setFavoriting(false));
   }
 
-  function handleReplyToggle(e: React.MouseEvent) {
+  function handleReplyToggle(e: React.MouseEvent<HTMLElement>) {
     e.stopPropagation();
     window.dispatchEvent(
       new CustomEvent("compose:open", {
@@ -405,12 +404,12 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
     );
   }
 
-  function handleRepostMenuToggle(e: React.MouseEvent) {
+  function handleRepostMenuToggle(e: React.MouseEvent<HTMLElement>) {
     e.stopPropagation();
     setRepostMenuOpen(!repostMenuOpen);
   }
 
-  function handleRepost(e: React.MouseEvent) {
+  function handleRepost(e: React.MouseEvent<HTMLElement>) {
     e.stopPropagation();
     setRepostMenuOpen(false);
     if (reposting || !clientActions) return;
@@ -442,7 +441,7 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
       .finally(() => setReposting(false));
   }
 
-  function handleQuoteOpen(e: React.MouseEvent) {
+  function handleQuoteOpen(e: React.MouseEvent<HTMLElement>) {
     e.stopPropagation();
     setRepostMenuOpen(false);
     window.dispatchEvent(
@@ -519,7 +518,7 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
     return () => document.removeEventListener("click", handleClick);
   }, [repostMenuOpen]);
 
-  function handleCardClick(e: React.MouseEvent) {
+  function handleCardClick(e: React.MouseEvent<HTMLElement>) {
     // Don't navigate if clicking a link, button, image, or anything in the media area
     const target = e.target as HTMLElement;
     if (
@@ -782,7 +781,7 @@ export const PostCard = memo(function PostCard({ post }: { post: PostData }) {
         // @ so the rendered "@" prefix doesn't double up.
         const qpHandleDisplay = qp.authorHandle.replace(/^@/, "");
 
-        function handleQuotedPostClick(e: React.MouseEvent) {
+        function handleQuotedPostClick(e: React.MouseEvent<HTMLElement>) {
           e.stopPropagation();
           const target = e.target as HTMLElement;
           if (target.closest("a") || target.closest("button") || target.tagName === "IMG") return;

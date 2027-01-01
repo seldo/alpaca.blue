@@ -48,7 +48,7 @@ export function BlueskyConnect() {
           type="text"
           placeholder="Handle (e.g. you.bsky.social)"
           value={handle}
-          onChange={(e) => setHandle(e.target.value)}
+          onChange={(e) => setHandle(e.currentTarget.value)}
           className="input"
           required
         />

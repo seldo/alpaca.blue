@@ -7,6 +7,7 @@ import { storeKey } from "./types";
 import { BlueskyClient } from "./bluesky";
 import { mastodonFavourite, mastodonReblog, mastodonPostStatus, type MastodonCredentials } from "./mastodon";
 import { patchPost } from "./store";
+import { applyLocalPatch } from "./feed-store";
 import { getSettings } from "./settings";
 
 export interface Clients {
@@ -31,7 +32,9 @@ export async function likePost(
     result = await mastodonFavourite(clients.mastodon, post.platformPostId, post.viewerLiked);
   }
 
-  await patchPost(storeKey(post.platform, post.platformPostId), result).catch(() => {});
+  const key = storeKey(post.platform, post.platformPostId);
+  applyLocalPatch(key, result);
+  await patchPost(key, result).catch(() => {});
   return result;
 }
 
@@ -79,6 +82,8 @@ export async function repostPost(
     }
   }
 
-  await patchPost(storeKey(post.platform, post.platformPostId), result).catch(() => {});
+  const key = storeKey(post.platform, post.platformPostId);
+  applyLocalPatch(key, result);
+  await patchPost(key, result).catch(() => {});
   return result;
 }

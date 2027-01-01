@@ -428,12 +428,33 @@ export class BlueskyClient {
   }
 
   // Fetches the home timeline and maps it to ClientPosts (with dedupe hashes).
-  async getTimeline(limit = 50): Promise<ClientPost[]> {
-    const res = await this.request("GET", `/xrpc/app.bsky.feed.getTimeline?limit=${limit}`);
+  async getTimeline(limit = 50, cursor?: string): Promise<ClientPost[]> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (cursor) qs.set("cursor", cursor);
+    const res = await this.request("GET", `/xrpc/app.bsky.feed.getTimeline?${qs}`);
     if (!res.ok) throw new Error(`Bluesky getTimeline failed: ${res.status}`);
     const data = await res.json();
     const items = (data.feed || []) as Parameters<typeof mapBlueskyFeedItem>[0][];
     return attachDedupeHashes(items.map(mapBlueskyFeedItem));
+  }
+
+  // Incremental poll helper: fetches a compact 15-item page first instead of 50
+  // full hydrated posts on every 25s poll. If all 15 are unseen (busy period),
+  // fetches one more page via cursor so nothing is missed.
+  async getTimelineIncremental(knownKeys: ReadonlySet<string>): Promise<ClientPost[]> {
+    const res = await this.request("GET", `/xrpc/app.bsky.feed.getTimeline?limit=15`);
+    if (!res.ok) throw new Error(`Bluesky getTimeline failed: ${res.status}`);
+    const data = await res.json();
+    const items = (data.feed || []) as Parameters<typeof mapBlueskyFeedItem>[0][];
+    const mapped = attachDedupeHashes(items.map(mapBlueskyFeedItem));
+    const allUnseen =
+      mapped.length >= 15 &&
+      mapped.every((p) => !knownKeys.has(`bluesky:${p.platformPostId}`));
+    if (allUnseen && data.cursor) {
+      const more = await this.getTimeline(35, data.cursor).catch(() => []);
+      return [...mapped, ...more];
+    }
+    return mapped;
   }
 
   // Fetches a single post by AT URI (for resolving cross-post mirror targets).

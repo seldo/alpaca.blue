@@ -2,36 +2,41 @@
   "name": "alpaca-blue",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "lint": "eslint"
+    "dev": "concurrently -k -n api,web \"tsx watch src/server/dev.ts\" \"vite --host 127.0.0.1 --port 3000\"",
+    "build": "vite build",
+    "start": "tsx src/server/prod.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src netlify"
   },
   "dependencies": {
     "@atproto/api": "^0.19.3",
     "@atproto/oauth-client-node": "^0.3.17",
+    "@hono/node-server": "^1.14.1",
     "@noble/curves": "^2.2.0",
     "@upstash/redis": "^1.37.0",
     "dompurify": "^3.4.18",
     "dotenv": "^17.3.1",
     "drizzle-orm": "^0.45.1",
     "hls.js": "^1.6.16",
+    "hono": "^4.7.6",
     "iron-session": "^8.0.4",
     "mysql2": "^3.19.1",
-    "next": "16.1.6",
-    "react": "19.2.3",
-    "react-dom": "19.2.3",
+    "preact": "^10.26.4",
     "undici": "^6.24.1"
   },
   "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@preact/preset-vite": "^2.10.2",
     "@types/node": "^20",
-    "@types/react": "^19",
-    "@types/react-dom": "^19",
+    "concurrently": "^9.1.2",
     "drizzle-kit": "^0.31.9",
     "eslint": "^9",
-    "eslint-config-next": "16.1.6",
+    "eslint-plugin-react-hooks": "^5.2.0",
     "tsx": "^4.22.4",
-    "typescript": "^5"
+    "typescript": "^5",
+    "typescript-eslint": "^8.26.1",
+    "vite": "^6.2.2"
   }
 }

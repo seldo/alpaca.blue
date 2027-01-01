@@ -17,16 +17,17 @@ those were removed in the client-fetching refactor. When something looks server-
 
 ## Tech Stack
 
-- **Framework:** Next.js (App Router, TypeScript)
+- **Frontend:** Vite + Preact (`preact/compat`, TypeScript), static App Shell + Service Worker (`public/sw.js`)
+- **API:** Hono (`src/server/app.ts`) deployed on Netlify Functions v2 (`netlify/functions/api.mts`) + Netlify Edge Function (`netlify/edge-functions/bootstrap.ts`) for `/api/bootstrap`
 - **Database:** MariaDB 11.8 on AWS RDS, via Drizzle ORM (mysql2 driver) — identities/persons/matching only; no post cache
-- **Auth:** Bluesky OAuth login is server-side (`@atproto/oauth-client-node`, DPoP keys in Redis); iron-session cookie. After login the browser fetches Bluesky directly using **brokered credentials** (see Bluesky OAuth Notes).
+- **Auth:** Bluesky OAuth login is server-side (`@atproto/oauth-client-node`, DPoP keys in Redis); `iron-session` encrypted cookie (`sealData`/`unsealData`, WebCrypto-compatible on Node + Deno Edge). After login the browser fetches Bluesky directly using **brokered credentials** (see Bluesky OAuth Notes).
 - **Mastodon:** OAuth (server-side app registration) to connect; afterward the browser calls the instance directly with the bearer token.
 - **Identity Resolution:** Heuristic pre-filtering + Claude LLM (Anthropic API)
-- **Client data layer:** `src/lib/client/` — direct platform fetch, WebCrypto DPoP signing (secp256k1 via `@noble/curves`), dedup/merge, IndexedDB store, WSS+poll realtime.
-- **Cache:** Upstash Redis (serverless REST via `@upstash/redis`) — now **only** Bluesky OAuth state/session + an identity profile-refresh debounce.
-- **Styling:** Plain CSS (no Tailwind), light theme, Work Sans font, alpaca.blue brand colors
-- **PWA:** manifest.json with app icons for home screen installation
-- **Hosting:** Netlify at alpaca.blue
+- **Client data layer:** `src/lib/client/` — persistent session feed store (`feed-store.ts`), Web Worker merge/dedup (`feed.worker.ts`), direct platform fetch (incremental Mastodon `since_id` + compact Bluesky polls), WebCrypto/noble DPoP signing, IndexedDB store (pruned to 500/feed), WSS+poll realtime.
+- **Cache:** Upstash Redis (serverless REST via `@upstash/redis`) — Bluesky OAuth state/session, distributed refresh lock, per-user write-through bootstrap blob (`user:bootstrap:{userId}`), and identity profile-refresh debounce.
+- **Styling:** Plain CSS (no Tailwind, `src/styles/globals.css`), light theme, Work Sans font, alpaca.blue brand colors
+- **PWA:** `manifest.json` + static App Shell Service Worker (`public/sw.js`) for instant offline-capable launches
+- **Hosting:** Netlify at alpaca.blue (`netlify.toml`)
 
 ## Project Structure
 
@@ -152,6 +153,7 @@ The brokered Bluesky access token + DPoP key and the Mastodon bearer token are e
 - Remaining uses (all built inline with `KEY_PREFIX`):
   - **Bluesky OAuth state** (`bluesky:state:{key}`, 10min TTL) and **sessions** (`bluesky:session:{did}`, no TTL) — NodeOAuthClient stores.
   - **Distributed refresh lock** — serializes Bluesky token refresh across serverless instances.
+  - **Per-user bootstrap blob** (`user:bootstrap:{userId}`, 7d TTL, write-through invalidated on mutations) — read alongside `bluesky:session:{did}` in a single `MGET` by the `/api/bootstrap` Netlify Edge Function and Node fallback, keeping RDS off the cold-boot path.
   - **Identity profile-refresh debounce** (`identity:profile_fetched:{id}`, 60s) — `identities/[id]/refresh`.
 - Non-OAuth Redis calls use `.catch(() => {})` to fail silently.
 

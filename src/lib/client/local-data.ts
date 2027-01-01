@@ -9,8 +9,10 @@ import { resetIdentityMap } from "./identities";
 import { resetSettings } from "./settings";
 import { resetMirrorCache } from "./mirrors";
 import { resetBootstrapUser } from "./bootstrap";
+import { resetFeedStore } from "./feed-store";
 
 export async function clearLocalData(): Promise<void> {
+  resetFeedStore();
   resetSharedClients();
   resetIdentityMap();
   resetSettings();

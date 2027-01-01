@@ -1,19 +1,16 @@
 "use client";
 
-import { useState, useEffect, type ReactNode } from "react";
-import { useRouter, usePathname } from "next/navigation";
-import Link from "next/link";
-import dynamic from "next/dynamic";
+import { lazy, Suspense, useState, useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { useRouter, usePathname, Link } from "@/lib/client/router";
 import type { ReplyTarget, QuoteTarget } from "@/components/CreatePost";
-import type { BootstrapPayload, BootstrapUser } from "@/lib/server-bootstrap";
-import { hydrateFromBootstrap, getCachedUser, fetchCurrentUser } from "@/lib/client/bootstrap";
+import { getCachedUser, subscribeUser, loadBootstrap } from "@/lib/client/bootstrap";
+import { notifyPostCreated } from "@/lib/client/feed-store";
 import { clearLocalData } from "@/lib/client/local-data";
 
 // Lazy-load the composer (plus expandBareDomains + 17KB IANA TLD list) only
 // when the user opens Compose/Reply/Quote.
-const CreatePost = dynamic(
-  () => import("@/components/CreatePost").then((m) => m.CreatePost),
-  { ssr: false, loading: () => <div className="spinner-container"><div className="spinner" /></div> },
+const CreatePost = lazy(() =>
+  import("@/components/CreatePost").then((m) => ({ default: m.CreatePost })),
 );
 
 function getScreenTitle(pathname: string): string {
@@ -47,21 +44,8 @@ function sameRouteTapToRefresh(
   window.dispatchEvent(new CustomEvent("feed:refresh"));
 }
 
-export function AppLayout({
-  children,
-  bootstrap = null,
-}: {
-  children: ReactNode;
-  bootstrap?: BootstrapPayload | null;
-}) {
-  // Seed client singletons (IndexedDB userId, Bluesky/Mastodon credentials,
-  // slim identity map, settings) synchronously inside the lazy useState
-  // initializer so child feed hooks immediately read them on first mount
-  // without firing duplicate boot API calls.
-  const [user, setUser] = useState<BootstrapUser | null>(() => {
-    if (bootstrap) hydrateFromBootstrap(bootstrap);
-    return bootstrap?.user ?? getCachedUser();
-  });
+export function AppLayout({ children }: { children: ReactNode }) {
+  const user = useSyncExternalStore(subscribeUser, getCachedUser);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeReplyTo, setComposeReplyTo] = useState<ReplyTarget | undefined>(undefined);
   const [composeQuoteOf, setComposeQuoteOf] = useState<QuoteTarget | undefined>(undefined);
@@ -71,11 +55,8 @@ export function AppLayout({
   const screenTitle = getScreenTitle(pathname);
 
   useEffect(() => {
-    if (user) return;
-    fetchCurrentUser().then((data) => {
-      if (data) setUser(data);
-    });
-  }, [user]);
+    void loadBootstrap();
+  }, []);
 
   // Listen for compose:open events fired by other components (e.g. PostCard
   // reply / quote buttons). detail.replyTo or detail.quoteOf is optional —
@@ -187,8 +168,7 @@ export function AppLayout({
     // cache to delete.
     await clearLocalData();
     await fetch("/api/auth/logout", { method: "POST" });
-    setUser(null);
-    router.push("/login");
+    router.replace("/login");
   }
 
   return (
@@ -367,15 +347,18 @@ export function AppLayout({
             <p className="create-post-modal-title">
               {composeReplyTo ? "Reply" : composeQuoteOf ? "Quote post" : "New Post"}
             </p>
-            <CreatePost
-              replyTo={composeReplyTo}
-              quoteOf={composeQuoteOf}
-              onClose={closeCompose}
-              onPosted={() => {
-                closeCompose();
-                window.dispatchEvent(new CustomEvent("posts:created"));
-              }}
-            />
+            <Suspense fallback={<div className="spinner-container"><div className="spinner" /></div>}>
+              <CreatePost
+                replyTo={composeReplyTo}
+                quoteOf={composeQuoteOf}
+                onClose={closeCompose}
+                onPosted={() => {
+                  closeCompose();
+                  notifyPostCreated();
+                  window.dispatchEvent(new CustomEvent("posts:created"));
+                }}
+              />
+            </Suspense>
           </div>
         </div>
       )}

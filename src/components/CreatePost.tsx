@@ -202,17 +202,17 @@ export function CreatePost({ onClose, onPosted, replyTo, quoteOf }: CreatePostPr
   }
 
   async function handleImageSelect(e: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files || []);
+    const files = Array.from(e.currentTarget.files || []);
     // Reset input so the same file can be re-selected after removal
     if (fileInputRef.current) fileInputRef.current.value = "";
     await addFiles(files);
   }
 
-  function handleDrop(e: React.DragEvent) {
+  function handleDrop(e: React.DragEvent<HTMLFormElement>) {
     e.preventDefault();
     setDragOver(false);
     if (posting) return;
-    addFiles(Array.from(e.dataTransfer.files));
+    if (e.dataTransfer?.files) addFiles(Array.from(e.dataTransfer.files));
   }
 
   function removeImage(index: number) {
@@ -500,7 +500,7 @@ export function CreatePost({ onClose, onPosted, replyTo, quoteOf }: CreatePostPr
       className={`create-post-form${dragOver ? " drag-over" : ""}`}
       onDragOver={(e) => {
         // Only react to file drags, and preventDefault to allow the drop.
-        if (e.dataTransfer.types.includes("Files")) {
+        if (e.dataTransfer?.types.includes("Files")) {
           e.preventDefault();
           if (!posting) setDragOver(true);
         }
@@ -553,7 +553,7 @@ export function CreatePost({ onClose, onPosted, replyTo, quoteOf }: CreatePostPr
         className="post-reply-input create-post-input"
         placeholder={replyTo ? "Write your reply…" : quoteOf ? "Add your comment…" : "What's up?"}
         value={text}
-        onChange={(e) => { setText(e.target.value); setError(null); }}
+        onChange={(e) => { setText(e.currentTarget.value); setError(null); }}
         rows={4}
         disabled={posting}
         autoFocus
@@ -722,7 +722,7 @@ function AltEditor({ file, previewUrl, value, onSave, onCancel }: AltEditorProps
       <textarea
         className="alt-editor-textarea"
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => setDraft(e.currentTarget.value)}
         maxLength={ALT_MAX}
         placeholder="Describe this image for screen readers…"
         autoFocus

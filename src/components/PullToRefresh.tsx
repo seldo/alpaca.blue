@@ -54,10 +54,13 @@ function wheelPixels(e: WheelEvent): number {
 export function PullToRefresh({
   onRefresh,
   refreshing: externalRefreshing = false,
+  active = true,
 }: {
   onRefresh: () => Promise<unknown>;
   // Show the bubble for refreshes started elsewhere (initial load, nav-tab tap).
   refreshing?: boolean;
+  // Disable gesture listeners while a keep-alive view is hidden.
+  active?: boolean;
 }) {
   const [triggered, setTriggered] = useState(false);
   const spinning = triggered || externalRefreshing;
@@ -90,6 +93,7 @@ export function PullToRefresh({
   }, [spinning]);
 
   useEffect(() => {
+    if (!active) return;
     const draw = paint.current;
 
     const trigger = async () => {
@@ -258,7 +262,7 @@ export function PullToRefresh({
       if (frame) cancelAnimationFrame(frame);
       if (wheelReset) clearTimeout(wheelReset);
     };
-  }, []);
+  }, [active]);
 
   return (
     <div className="ptr" aria-hidden={!spinning}>

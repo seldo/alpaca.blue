@@ -24,13 +24,17 @@ export async function getMastodonCredentials(): Promise<MastodonCredentials | nu
 }
 
 // Fetches the home timeline and maps it to ClientPosts (with dedupe hashes).
+// Pass `sinceId` on incremental refreshes to download ONLY statuses newer than
+// the newest status already in memory instead of re-fetching 40 every time.
 export async function fetchMastodonHomeTimeline(
   creds: MastodonCredentials,
-  { limit = 40 }: { limit?: number } = {},
+  { limit = 40, sinceId }: { limit?: number; sinceId?: string | null } = {},
 ): Promise<ClientPost[]> {
   const instanceHost = new URL(creds.instanceUrl).hostname;
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (sinceId) qs.set("since_id", sinceId);
   const res = await fetch(
-    `${creds.instanceUrl}/api/v1/timelines/home?limit=${limit}`,
+    `${creds.instanceUrl}/api/v1/timelines/home?${qs}`,
     { headers: { Authorization: `Bearer ${creds.accessToken}` } },
   );
   if (!res.ok) {
